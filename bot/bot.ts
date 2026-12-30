@@ -273,6 +273,9 @@ const isChatter = (text: string) =>
   !/[\p{L}\p{N}]/u.test(text) ||
   /^(ok(ay)?|k|lol|lmao|(ha)+h?|he(he)+|hm+|thanks?( you| u)?( so much| a lot)?|thx|ty|tysm|np|no problem|welcome|cool|nice( one)?|great|awesome|perfect|wow|yes|yep|yeah|ya|no|nope|sure|noted|congrats|congratulations|same|true|right|exactly|good (one|job)|well done)[\s!.,)(:😀-🙏👍]*$/iu.test(text);
 
+/** How long after the bot's last words an untagged group message may still be part of the conversation. */
+const TALKING_MS = 10 * 60_000;
+
 /** Sounds like something was changed: only allowed out if something was. */
 const CLAIMS_A_CHANGE =
   /^(done|updated|marked|created|added|assigned|deleted|moved|saved|noted down|all set)\b|\bI(['’]ve| have| just| already)* (updated|marked|created|added|assigned|reassigned|deleted|removed|moved|renamed|set|saved|changed|sent|notified|reminded|logged)\b/i;
@@ -1048,13 +1051,15 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
 
     const reply = ctx.msg.reply_to_message;
     // Talking to the bot: a private chat, an @mention, or a reply to one of its messages.
-    const addressed =
+    const direct =
       ctx.chat.type === "private" ||
       (!!ctx.me.username && text.toLowerCase().includes(`@${ctx.me.username.toLowerCase()}`)) ||
       reply?.from?.id === ctx.me.id;
-    if (!addressed && isChatter(text)) return;
-    if (addressed) await ctx.replyWithChatAction("typing").catch(() => {});
+    if (!direct && isChatter(text)) return;
+    if (direct) await ctx.replyWithChatAction("typing").catch(() => {});
     const history = await recall(ctx);
+    // People don't tag the bot again for every line of a conversation.
+    const justTalked = !direct && history.some((t) => t.role === "assistant" && Date.now() - t.at.getTime() < TALKING_MS);
 
     // In a team's group, the AI only assigns work within that team.
     const memberIds = team
@@ -1154,15 +1159,16 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
         })),
         replyToTaskRef: replyTask ? taskRefs.find((r) => String(r.task._id) === String(replyTask._id))?.ref : null,
         replyToText: reply && "text" in reply ? (reply.text ?? null) : null,
-        addressedToBot: addressed,
+        addressedToBot: direct,
+        justTalked,
         followUp: asked ? { original: asked.text, question: asked.question } : null,
         now: new Date(),
         timeZone: TIME_ZONE,
       });
     } catch (err) {
       console.error("[ai] interpret failed:", (err as Error).message);
-      if (addressed) await say(ctx, "Sorry, I can't process that right now, so nothing was changed. Try me again in a few minutes. Commands like /tasks, /progress and /done still work.");
-      else if (!tagged && looksLikeInstruction(text)) await react(ctx, "🤔");
+      if (direct) await say(ctx, "Sorry, I can't process that right now, so nothing was changed. Try me again in a few minutes. Commands like /tasks, /progress and /done still work.");
+      else if (!tagged && (looksLikeInstruction(text) || (justTalked && text.includes("?")))) await react(ctx, "🤔");
       return;
     }
 
@@ -1172,6 +1178,8 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     const refs: Refs = { tasks: taskRefs, members: memberRefs, foreign };
     const changes = toChanges(result.actions, refs);
     const questions = result.actions.flatMap((a) => (a.type === "ask" ? [a.question] : []));
+    // Untagged in a group, but the AI heard it was for the bot: answer. A change there still only gets its 👍.
+    const addressed = direct || (result.toBot && !changes.length);
     const calling = result.actions.some((a) => a.type === "meeting_call");
     /** They asked for a change the AI got wrong: a ticket or a format that doesn't exist. Its reply can't be trusted then. */
     const lost = result.dropped > 0 || result.actions.filter((a) => a.type !== "ask" && a.type !== "meeting_call").length > changes.length;

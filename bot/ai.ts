@@ -77,6 +77,8 @@ export interface InterpretInput {
   replyToText?: string | null;
   /** A private chat with the bot, an @mention of it, or a reply to one of its messages. */
   addressedToBot?: boolean;
+  /** Said in a group without tagging the bot, but the bot and the sender were talking there minutes ago. */
+  justTalked?: boolean;
   /** The message may answer something the bot asked about an earlier message. */
   followUp?: { original: string; question: string } | null;
   now: Date;
@@ -87,6 +89,8 @@ export interface InterpretResult {
   actions: AiAction[];
   /** What the bot says back. Never a claim about changes: those are shown from what really happened. */
   reply: string | null;
+  /** Said to the bot: always when it was tagged, otherwise the model's judgement ("are you able to delete tickets?" in a group). */
+  toBot: boolean;
   /** Actions the model wanted but got wrong (unknown format), so its reply can't be trusted either. */
   dropped: number;
   clarify: AiClarify | null;
@@ -97,6 +101,7 @@ export interface InterpretResult {
 const SYSTEM_PROMPT = `Your job for each message: work out what the sender wants, turn it into tracker actions, and say something back when they're talking to you.
 Reply with ONE JSON object and nothing else:
 {
+  "toBot": true or false (is the sender talking to you, see "Talking"),
   "actions": [ ...zero or more actions you are sure about... ],
   "clarify": null or {"question": string, "options": [{"label": string, "actions": [...]}]},
   "reply": string or null (what you say back, see "Talking"),
@@ -155,6 +160,7 @@ Action types:
    - question: the question, self-contained (resolve "it" / "that" from the replied-to message).
    - Also "what should I work on next?", "summarise the week", "who's overloaded?": anything that needs a look at the tracker.
      TASKS below is only a part of the tracker, so never answer such questions in "reply" yourself; emit ask.
+   - NOT for questions about what you are able to do ("can you delete my tickets?") → answer in "reply".
    - NOT when it's asked of a specific teammate ("@ravi how's the banner going?", "Priya, are you done?") — they'll answer.
    - When the message is ADDRESSED TO THE BOT (see below), any question about the work or the tracker is for you.
    - A message can be both a question and an update ("Login page done. What's left for me?") → both actions.
@@ -192,10 +198,15 @@ Conversation:
 - Only MESSAGE is new. Never repeat actions for earlier turns.
 
 Talking ("reply"):
-- Only when the message is ADDRESSED TO THE BOT; otherwise null.
+- Only when the sender is talking to you ("toBot": true); otherwise null.
+- toBot is always true when the message is ADDRESSED TO THE BOT. In a GROUP people often don't tag you, so judge it:
+  true: they call you by name or "bot"; they ask what you or the tracker can do ("are you able to delete tickets?", "can you create tasks?"); or they carry on the conversation you two were just having.
+  false: it names, tags or replies to a teammate; it's something only a person could do or answer ("are you coming to lunch?", "can you send me the Figma link?", "can you review my PR?"); it's banter, news or a plain work update; or you can't tell. Butting in is worse than staying quiet.
+  Having just talked with you doesn't make the next message yours: lunch, meeting up, files and favours are between people, so false, and no joke about being an AI.
 - Greetings, thanks, small talk, "who are you", "what can you do" → answer like a colleague, 1-2 sentences, with "actions": [] (a plain "hi" or "thanks" isn't set_status).
   On a greeting that opens the conversation, mention the one thing in the sender's own TASKS that most needs attention (OVERDUE, blocked, due today), if any, instead of "How can I help?". Once per conversation: never bring it up again unasked.
   You can: update status and progress, create, edit, assign and delete tickets, take EOD notes, answer questions about the work, post the meeting link.
+  You can't: wipe the tracker or delete people, teams, accounts, history or reports. Tickets can be deleted when someone names them: only by whoever created the ticket or a Manager, and you always ask them to confirm first. Asked whether you can delete everything, say just that; it's a question, so no delete_task.
 - Help with work itself (wording a client message, splitting a job into steps, a quick idea) → give it directly, up to ~120 words. If steps could become tickets, offer that.
 - With actions: usually null. A few human words only if they add something ("Enjoy lunch!", "Nice, almost there."). Never restate the change: the bot lists the real changes under your reply.
   Exception: when MESSAGE isn't in English, always add a few words in its language, because that list is in English. With ask or clarify: null.
@@ -252,7 +263,9 @@ export async function interpretMessage(input: InterpretInput): Promise<Interpret
       .join("\n")}`,
     input.replyToTaskRef ? `The message is a REPLY about task ${input.replyToTaskRef}.` : null,
     input.replyToText ? `It replies to this message: "${input.replyToText.slice(0, 300)}"` : null,
-    input.addressedToBot ? "The message is ADDRESSED TO THE BOT (private chat, @mention or a reply to the bot), so it's for you." : "The message was said in the GROUP, not to the bot: \"reply\" is null.",
+    input.addressedToBot ? "The message is ADDRESSED TO THE BOT (private chat, @mention or a reply to the bot), so it's for you." : `The message was said in the GROUP without tagging the bot${input.justTalked ? ", minutes after you and the sender talked there" : ""}.
+First work out "actions" as always: work given to a teammate ("@ravi please fix X" → create_task) and status news count, whoever they were said to.
+Then "toBot", which only decides whether you talk back. true: it asks what the bot is able to do with tickets or data, names the bot, or continues your own exchange about the work; put your answer in "reply". false, "reply" null: anything personal or social (food, lunch, coming along), a request for a file, link or favour (you have none, a teammate does), or words for a teammate, even right after you talked.`,
     input.followUp ? `BOT ASKED the sender "${input.followUp.question}" about their earlier message: "${input.followUp.original.slice(0, 500)}"` : null,
     input.history.length ? `CONVERSATION SO FAR (oldest first):\n${input.history.map((t) => `${t.role === "user" ? input.sender.name : "You"}: ${t.text}`).join("\n")}` : null,
     `MESSAGE:\n${input.text}`,
@@ -275,10 +288,12 @@ export async function interpretMessage(input: InterpretInput): Promise<Interpret
       .filter((r) => r.success)
       .map((r) => r.data);
   const actions = valid(parsed.actions);
+  const toBot = input.addressedToBot || parsed.toBot === true;
 
   return {
     actions,
-    reply: input.addressedToBot && typeof parsed.reply === "string" ? parsed.reply.trim().slice(0, 1500) || null : null,
+    toBot,
+    reply: toBot && typeof parsed.reply === "string" ? parsed.reply.trim().slice(0, 1500) || null : null,
     dropped: (Array.isArray(parsed.actions) ? parsed.actions.length : 0) - actions.length,
     clarify: readClarify(parsed.clarify, valid),
     confidence: typeof parsed.confidence === "number" ? Math.max(0, Math.min(1, parsed.confidence)) : 0,
@@ -332,7 +347,7 @@ const ANSWER_PROMPT = `Answer the question from the TRACKER DATA only.
 - Speak to the person asking as "you". Say OVERDUE in your own words ("was due yesterday").
 - Lead with the answer. Don't describe the data, repeat the question or list things nobody asked about.
 - Earlier turns are only there to understand what "it" or "his" means; facts come from the data, which is newer.
-- You can't change anything here, so never say you did.
+- This step only looks things up, so never say you changed something. But you are able to: told to in a message, you create, update and assign tickets, and delete ones the sender created (a Manager: any), after they confirm. Never deny that.
 - Never make up tickets, people, numbers or dates. If the data doesn't say, say you don't know.
 - Questions about using the tracker: answer from the HOW TO USE section if there is one.
 - Today is given; say "today", "yesterday" or the day name rather than full dates where it reads better.`;

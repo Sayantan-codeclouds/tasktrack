@@ -7,6 +7,7 @@ import { ChatTurn } from "../src/lib/models/ChatTurn";
 export interface Turn {
   role: "user" | "assistant";
   text: string;
+  at: Date;
 }
 
 const MAX_TURNS = 10;
@@ -22,9 +23,9 @@ export async function recall(ctx: Context): Promise<Turn[]> {
   const turns = await ChatTurn.find({ ...key, createdAt: { $gte: new Date(Date.now() - RECENT_MS) } })
     .sort({ createdAt: -1, _id: -1 })
     .limit(MAX_TURNS)
-    .select("role text")
+    .select("role text createdAt")
     .lean();
-  return turns.reverse().map((t) => ({ role: t.role, text: t.text }));
+  return turns.reverse().map((t) => ({ role: t.role, text: t.text, at: t.createdAt }));
 }
 
 /** Remember what they said (null: they tapped a button) and what the bot said or did about it. */
