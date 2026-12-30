@@ -1,6 +1,7 @@
 import { withUser } from "@/lib/api";
 import { ActivityLog } from "@/lib/models/ActivityLog";
-import { buildLogFilter } from "@/lib/logQuery";
+import { getImpersonatorId } from "@/lib/auth";
+import { buildLogFilter, readableRawText } from "@/lib/logQuery";
 import { hiddenIdsFor } from "@/lib/admin";
 import { ACTIVITY_LABEL } from "@/lib/constants";
 
@@ -11,11 +12,12 @@ const MAX_ROWS = 10_000;
 /** GET /api/logs/export?<same filters as /api/logs> → CSV download (newest first). */
 export const GET = withUser(async (req, { user }) => {
   const q = new URL(req.url).searchParams;
-  const logs = await ActivityLog.find(buildLogFilter(q, { withCursor: false, hideUserIds: await hiddenIdsFor(user) }))
+  const readerId = (await getImpersonatorId()) ? null : String(user._id);
+  const logs = await ActivityLog.find(buildLogFilter(q, { withCursor: false, hideUserIds: await hiddenIdsFor(user), readerId }))
     .sort({ createdAt: -1 })
     .limit(MAX_ROWS)
     .populate<{ user: { name: string } | null }>("user", "name")
-    .populate<{ actor: { name: string } | null }>("actor", "name")
+    .populate<{ actor: { _id: unknown; name: string } | null }>("actor", "name")
     .populate<{ task: { title: string } | null }>("task", "title")
     .lean();
 
@@ -37,7 +39,7 @@ export const GET = withUser(async (req, { user }) => {
       l.message,
       l.task?.title ?? "",
       l.source,
-      l.rawText ?? "",
+      readableRawText(l, l.actor?._id, readerId) ?? "",
       l.aiConfidence != null ? `${Math.round(l.aiConfidence * 100)}%` : "",
     ]),
   ];

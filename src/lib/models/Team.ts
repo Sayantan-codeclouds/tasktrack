@@ -96,6 +96,7 @@ const TeamSchema = new Schema<ITeam>(
 TeamSchema.index({ telegramChatId: 1 }, { unique: true, partialFilterExpression: { telegramChatId: { $type: "string" } } });
 TeamSchema.index({ linkCode: 1 }, { sparse: true });
 TeamSchema.index({ "members.user": 1 });
+TeamSchema.index({ updatedAt: -1 });
 TeamSchema.index({ lead: 1 });
 TeamSchema.index({ manager: 1 });
 TeamSchema.index({ "pending.telegramId": 1 });

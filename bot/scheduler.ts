@@ -13,7 +13,7 @@ import {
   type TeamReport,
 } from "../src/lib/reports";
 import { ReportDownload } from "../src/lib/models/ReportDownload";
-import { appTimeZone, localParts, weekStart } from "../src/lib/time";
+import { appTimeZone, hhmmOf, minutesOf, shiftClock, shiftEndMinutes, weekStart } from "../src/lib/time";
 import { POSITIONS, POSITION_GROUP, POSITION_RANK, isHhmm } from "../src/lib/constants";
 import { renderTeamReportPdf } from "../src/lib/teamReportPdf";
 import { buildEodPage, eodFileName } from "../src/lib/eod";
@@ -84,18 +84,17 @@ export async function sendTeamPack(api: Api, chatId: number | string, pack: Team
  */
 export async function postScheduledReports(api: Api, now = new Date()) {
   const tz = appTimeZone();
-  const { ymd, hhmm, weekday } = localParts(now, tz);
-  if (!WORK_DAYS.includes(weekday)) return [];
   const posted: string[] = [];
 
   // Every team — the private copies go out for teams without a Telegram group too.
   const teams = await Team.find({ reportsEnabled: { $ne: false } })
-    .select("_id name telegramChatId shiftEnd")
+    .select("_id name telegramChatId shiftStart shiftEnd")
     .lean();
   let overseers: Awaited<ReturnType<typeof overseersOnTelegram>> | null = null;
   for (const t of teams) {
-    // Each team's EOD goes out when its shift ends (default REPORT_EOD_TIME).
-    if (hhmm < (isHhmm(t.shiftEnd) ? t.shiftEnd : EOD_TIME)) continue;
+    // Each team's EOD goes out when its shift ends (default REPORT_EOD_TIME) — the next morning for a night shift.
+    const { ymd, weekday, minute } = shiftClock(now, tz, t);
+    if (!WORK_DAYS.includes(weekday) || minute < eodMinute(t)) continue;
     const jobs: { period: "day" | "week"; field: "lastEodPostedFor" | "lastEowPostedFor"; key: string }[] = [
       { period: "day", field: "lastEodPostedFor", key: ymd },
       ...(weekday === EOW_DAY ? [{ period: "week" as const, field: "lastEowPostedFor" as const, key: weekStart(ymd) }] : []),
@@ -103,14 +102,16 @@ export async function postScheduledReports(api: Api, now = new Date()) {
     for (const job of jobs) {
       const claimed = await Team.updateOne({ _id: t._id, [job.field]: { $ne: job.key } }, { $set: { [job.field]: job.key } });
       if (!claimed.modifiedCount) continue;
+      // Once the group has it, never post it again — whatever goes wrong after that.
+      let inGroup = false;
       try {
         const report = await buildTeamReport(String(t._id), job.period, ymd, { hideUserIds: await adminUserIds() });
         if (!report) continue;
         const text = formatReportText(report, { attendance: false });
         if (t.telegramChatId) {
           await api.sendMessage(t.telegramChatId, text);
-          // The full report as a file anyone in the group can download. The message is already out,
-          // so a failure here mustn't release the claim and post it twice.
+          inGroup = true;
+          // The full report as a file anyone in the group can download.
           await api
             .sendDocument(t.telegramChatId, new InputFile(Buffer.from(formatReportCsv(report), "utf8"), reportFileName(report, "csv")))
             .catch((err) => console.error(`[reports] failed to attach ${job.period} file for ${t.name}:`, err));
@@ -134,19 +135,16 @@ export async function postScheduledReports(api: Api, now = new Date()) {
       } catch (err) {
         console.error(`[reports] failed to post ${job.period} report for ${t.name}:`, err);
         // Let the next minute retry.
-        await Team.updateOne({ _id: t._id, [job.field]: job.key }, { $set: { [job.field]: null } });
+        if (!inGroup) await Team.updateOne({ _id: t._id, [job.field]: job.key }, { $set: { [job.field]: null } });
       }
     }
   }
   return posted;
 }
 
-/** "20:06" − 30 → "19:36" (kept within the day). */
-function minus(hhmm: string, minutes: number) {
-  const [h, m] = hhmm.split(":").map(Number);
-  const t = Math.min(23 * 60 + 59, Math.max(0, h * 60 + m - minutes));
-  return `${String(Math.floor(t / 60)).padStart(2, "0")}:${String(t % 60).padStart(2, "0")}`;
-}
+/** When a team's EOD goes out, in minutes since its day's midnight (past 1440 for a night shift). */
+const eodMinute = (t: { shiftStart?: string | null; shiftEnd?: string | null }) =>
+  isHhmm(t.shiftEnd) ? shiftEndMinutes(t.shiftStart, t.shiftEnd) : minutesOf(EOD_TIME);
 
 /**
  * Called every minute. ABSENT_AFTER_MIN after a team's shift starts, tells its Team Lead and Manager(s)
@@ -154,8 +152,7 @@ function minus(hhmm: string, minutes: number) {
  */
 export async function checkAbsences(api: Api, now = new Date()) {
   const tz = appTimeZone();
-  const { ymd, hhmm, weekday } = localParts(now, tz);
-  if (!WORK_DAYS.includes(weekday) || ABSENT_AFTER_MIN <= 0) return [];
+  if (ABSENT_AFTER_MIN <= 0) return [];
   const checked: string[] = [];
 
   const teams = await Team.find({ reportsEnabled: { $ne: false }, shiftStart: { $ne: null } })
@@ -164,9 +161,10 @@ export async function checkAbsences(api: Api, now = new Date()) {
   let overseers: Awaited<ReturnType<typeof overseersOnTelegram>> | null = null;
   for (const t of teams) {
     if (!isHhmm(t.shiftStart)) continue;
-    const checkAt = minus(t.shiftStart, -ABSENT_AFTER_MIN);
+    const { ymd, weekday, minute } = shiftClock(now, tz, t);
+    const checkAt = minutesOf(t.shiftStart) + ABSENT_AFTER_MIN;
     // Between the check time and the EOD — waking up after the EOD skips it.
-    if (hhmm < checkAt || hhmm >= (isHhmm(t.shiftEnd) ? t.shiftEnd : EOD_TIME)) continue;
+    if (!WORK_DAYS.includes(weekday) || minute < checkAt || minute >= eodMinute(t)) continue;
     const claimed = await Team.updateOne({ _id: t._id, lastAbsenceCheckFor: { $ne: ymd } }, { $set: { lastAbsenceCheckFor: ymd } });
     if (!claimed.modifiedCount) continue;
     try {
@@ -181,7 +179,7 @@ export async function checkAbsences(api: Api, now = new Date()) {
       const lead = t.lead ? await User.findById(t.lead).select("name telegramId").lean() : null;
       const mine = overseers.filter((o) => !o.teamIds || o.teamIds.includes(String(t._id)));
       const to = new Map([...mine, ...(lead?.telegramId ? [lead] : [])].map((p) => [p.telegramId!, p.name]));
-      const text = `🚫 Absent today — ${t.name}\nNot online by ${checkAt} (shift started ${t.shiftStart}):\n${absent.map((m) => `• ${m.name}`).join("\n")}`;
+      const text = `🚫 Absent today — ${t.name}\nNot online by ${hhmmOf(checkAt)} (shift started ${t.shiftStart}):\n${absent.map((m) => `• ${m.name}`).join("\n")}`;
       for (const [chatId, name] of to) {
         await api.sendMessage(chatId, text).catch((err) => console.error(`[reports] couldn't send ${t.name}'s absences to ${name}:`, (err as Error).message));
       }
@@ -202,17 +200,18 @@ const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;")
  */
 export async function remindMissingEods(api: Api, now = new Date()) {
   const tz = appTimeZone();
-  const { ymd, hhmm, weekday } = localParts(now, tz);
-  if (!WORK_DAYS.includes(weekday) || EOD_REMINDER_MINUTES <= 0) return [];
+  if (EOD_REMINDER_MINUTES <= 0) return [];
   const reminded: string[] = [];
 
   const teams = await Team.find({ telegramChatId: { $ne: null }, reportsEnabled: { $ne: false } })
-    .select("_id name telegramChatId shiftEnd")
+    .select("_id name telegramChatId shiftStart shiftEnd")
     .lean();
   for (const t of teams) {
     const eodAt = isHhmm(t.shiftEnd) ? t.shiftEnd : EOD_TIME;
     // Only between the reminder time and the EOD itself — a late wake-up skips straight to the EOD.
-    if (hhmm < minus(eodAt, EOD_REMINDER_MINUTES) || hhmm >= eodAt) continue;
+    const { ymd, weekday, minute } = shiftClock(now, tz, t);
+    const dueAt = eodMinute(t);
+    if (!WORK_DAYS.includes(weekday) || minute < dueAt - EOD_REMINDER_MINUTES || minute >= dueAt) continue;
     const claimed = await Team.updateOne({ _id: t._id, lastEodReminderFor: { $ne: ymd } }, { $set: { lastEodReminderFor: ymd } });
     if (!claimed.modifiedCount) continue;
     try {

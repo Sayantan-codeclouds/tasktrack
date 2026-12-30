@@ -35,7 +35,7 @@ async function markSeen(req: Request, user: Pick<IUser, "_id" | "lastSeenAt">) {
   if (req.method === "GET" || (user.lastSeenAt && Date.now() - user.lastSeenAt.getTime() < 60_000)) return;
   // The admin looking around as someone doesn't make that person "active".
   if (await getImpersonatorId()) return;
-  await User.updateOne({ _id: user._id }, { $set: { lastSeenAt: new Date() } });
+  await User.updateOne({ _id: user._id }, { $set: { lastSeenAt: new Date() } }, { timestamps: false });
 }
 
 export function handleError(err: unknown) {

@@ -11,6 +11,7 @@ export interface IActivityLog {
   message: string;
   source: Source;
   rawText?: string | null;
+  rawInGroup?: boolean;
   aiConfidence?: number | null;
   meta?: Record<string, unknown> | null;
   createdAt: Date;
@@ -28,7 +29,9 @@ const ActivityLogSchema = new Schema<IActivityLog>(
     type: { type: String, enum: ACTIVITY_TYPES, required: true },
     message: { type: String, required: true },
     source: { type: String, enum: SOURCES, required: true },
+    // What the person wrote to the bot. Only they may read it, unless they wrote it in a group (see lib/logQuery.ts).
     rawText: { type: String, default: null },
+    rawInGroup: { type: Boolean, default: false },
     aiConfidence: { type: Number, default: null },
     meta: { type: Schema.Types.Mixed, default: null },
   },

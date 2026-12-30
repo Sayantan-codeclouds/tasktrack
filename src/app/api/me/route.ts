@@ -3,7 +3,8 @@ import { z } from "zod";
 import { jsonError, withUser } from "@/lib/api";
 import { Task } from "@/lib/models/Task";
 import { Team } from "@/lib/models/Team";
-import { getImpersonatorId, hashPassword, verifyPassword } from "@/lib/auth";
+import { getImpersonatorId, startSession } from "@/lib/auth";
+import { hashPassword, verifyPassword } from "@/lib/password";
 import { logActivity } from "@/lib/services";
 
 export const dynamic = "force-dynamic";
@@ -86,11 +87,13 @@ export const PATCH = withUser(async (req, { user }) => {
       return jsonError("Current password is incorrect", 400);
     }
     user.passwordHash = await hashPassword(body.newPassword);
+    user.sessionVersion = (user.sessionVersion ?? 0) + 1; // signs out every other device
     changed.push("password");
   }
   if (!changed.length) return NextResponse.json({ ok: true });
 
   await user.save();
+  if (changed.includes("password")) await startSession(user); // …but not this one
   await logActivity(
     { type: "profile_updated", user: user._id, message: `${user.name} updated their ${changed.join(" and ")}` },
     { source: "web" },

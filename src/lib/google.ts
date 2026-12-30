@@ -12,9 +12,11 @@ export const OAUTH_COOKIE = "tt_oauth";
 export const googleEnabled = () => Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
 
 /** Where Google sends people back. Must match an "Authorized redirect URI" in Google Cloud. */
-export function redirectUri(requestUrl: string) {
-  const base = process.env.APP_URL?.replace(/\/$/, "") || new URL(requestUrl).origin;
-  return `${base}/api/auth/google/callback`;
+export const redirectUri = (requestUrl: string) => siteUrl("/api/auth/google/callback", requestUrl).toString();
+
+/** A page on this site. Behind a proxy (Render) the request's own address is localhost, so APP_URL comes first. */
+export function siteUrl(path: string, requestUrl: string) {
+  return new URL(path, process.env.APP_URL || requestUrl);
 }
 
 const b64url = (buf: Buffer) => buf.toString("base64url");

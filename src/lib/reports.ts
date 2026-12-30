@@ -6,7 +6,7 @@ import { ActivityLog, type IActivityLog } from "./models/ActivityLog";
 import { User } from "./models/User";
 import { ReportDoc } from "./models/ReportDoc";
 import { POSITION_GROUP, TASK_STATUS, ticketKey, type Position, type Priority, type TaskStatus } from "./constants";
-import { addDays, appTimeZone, dayKey, formatDay, startOfDay, weekdayOf, weekStart } from "./time";
+import { addDays, appTimeZone, dayOffset, formatDay, startOfDay, weekdayOf, weekStart, workDayKey, workDayStart } from "./time";
 
 export type Period = "day" | "week";
 
@@ -172,9 +172,6 @@ export async function buildTeamReport(
   const from = period === "day" ? date : weekStart(date);
   const days = period === "day" ? [date] : Array.from({ length: 7 }, (_, i) => addDays(from, i));
   const to = days[days.length - 1];
-  const start = startOfDay(from, tz);
-  const end = startOfDay(addDays(to, 1), tz);
-  const clipEnd = new Date(Math.min(end.getTime(), Date.now()));
 
   const team = await Team.findById(teamId)
     .populate<{ members: { user: { _id: Types.ObjectId; name: string; position: Position | null; createdAt: Date } | null }[] }>(
@@ -185,7 +182,14 @@ export async function buildTeamReport(
     .populate<{ manager: { _id: Types.ObjectId; name: string } | null }>("manager", "name")
     .lean();
   if (!team) return null;
-  const dayBounds = days.map((d) => ({ day: d, start: startOfDay(d, tz).getTime(), end: startOfDay(addDays(d, 1), tz).getTime() }));
+  // A night shift counts as the day it started on: these teams' days don't turn over at midnight.
+  const offset = dayOffset(team.shiftStart, team.shiftEnd);
+  const dayAt = (at: Date) => workDayKey(at, tz, offset);
+  const startOf = (ymd: string) => workDayStart(ymd, tz, offset);
+  const start = startOf(from);
+  const end = startOf(addDays(to, 1));
+  const clipEnd = new Date(Math.min(end.getTime(), Date.now()));
+  const dayBounds = days.map((d) => ({ day: d, start: startOf(d).getTime(), end: startOf(addDays(d, 1)).getTime() }));
 
   const teamTaskIds = await Task.find({ team: team._id }).distinct("_id");
   const memberIds = team.members.flatMap((m) => (m.user ? [m.user._id] : []));
@@ -217,7 +221,7 @@ export async function buildTeamReport(
     (p.days[day] ??= { onlineMinutes: 0, breakMinutes: 0, firstOnline: null, lastOffline: null, absent: false, lastActive: null, lateBy: null, events: [] });
   const note = (id: string, at: Date, e: Omit<MemberEvent, "at">) => {
     if (!id) return;
-    const d = dayOf(person(id), dayKey(at, tz));
+    const d = dayOf(person(id), dayAt(at));
     d.events.push({ ...e, at: at.toISOString() });
     if (e.kind !== "presence" && (!d.lastActive || d.lastActive < at.toISOString())) d.lastActive = at.toISOString();
   };
@@ -268,7 +272,7 @@ export async function buildTeamReport(
       const meta = e.meta as Meta;
       // Admin changes are anonymous — don't credit them to anyone.
       const actor = (e.meta as Meta)?.byAdmin ? "" : String(e.actor ?? e.user ?? "");
-      const day = dayKey(e.createdAt, tz);
+      const day = dayAt(e.createdAt);
       if (e.type === "task_created") {
         isNew = true;
         createdDay = day;
@@ -385,7 +389,7 @@ export async function buildTeamReport(
   for (const d of pageEods) {
     const p = people.get(String(d.user));
     if (!p || p.days[d.key]?.events.some((e) => e.kind === "eod")) continue;
-    const at = new Date(Math.min(d.updatedAt.getTime(), startOfDay(addDays(d.key, 1), tz).getTime() - 1000)).toISOString();
+    const at = new Date(Math.min(d.updatedAt.getTime(), startOf(addDays(d.key, 1)).getTime() - 1000)).toISOString();
     p.eodNotes.push({ at, text: d.summary });
     dayOf(p, d.key).events.push({ at, kind: "eod", text: d.summary });
   }
@@ -430,7 +434,7 @@ export async function buildTeamReport(
       since.set(id, at);
       const p = people.get(id);
       if (!p) continue;
-      const d = dayOf(p, dayKey(new Date(at), tz));
+      const d = dayOf(p, dayAt(new Date(at)));
       if (to === "online" && !d.firstOnline) d.firstOnline = new Date(at).toISOString();
       // Logout = going offline and staying offline; coming back clears it.
       d.lastOffline = to === "offline" ? new Date(at).toISOString() : null;

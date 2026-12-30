@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { connectDB } from "./db";
 import { User } from "./models/User";
-import { hashPassword } from "./auth";
+import { hashPassword } from "./password";
 import { logActivity } from "./services";
 
 // "Forgot password" goes through the Telegram bot: being in the linked Telegram account proves who you are.

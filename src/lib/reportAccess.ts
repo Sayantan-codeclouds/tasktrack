@@ -2,8 +2,8 @@ import "server-only";
 import { isValidObjectId } from "mongoose";
 import { jsonError } from "./api";
 import { canViewTeamReports } from "./constants";
-import { teamIdsForUser } from "./teams";
-import { appTimeZone, dayKey, isYmd } from "./time";
+import { teamIdsForUser, todayForTeam } from "./teams";
+import { isYmd } from "./time";
 import type { IUser } from "./models/User";
 import type { Period } from "./reports";
 
@@ -16,6 +16,6 @@ export async function reportParams(user: IUser, input: { team?: string | null; p
     return { ok: false as const, error: jsonError("Reports are for Managers, and Team Leads of this team", 403) };
   }
   const period: Period = input.period === "week" ? "week" : "day";
-  const date = isYmd(input.date) ? input.date : dayKey(new Date(), appTimeZone());
+  const date = isYmd(input.date) ? input.date : await todayForTeam(team);
   return { ok: true as const, team, period, date };
 }

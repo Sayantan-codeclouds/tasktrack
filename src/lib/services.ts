@@ -5,7 +5,7 @@ import { Task, type ITask } from "./models/Task";
 import { ActivityLog } from "./models/ActivityLog";
 import { nextSeq } from "./models/Counter";
 import { Team } from "./models/Team";
-import { addDays, appTimeZone, dayKey, startOfDay } from "./time";
+import { addDays, appTimeZone, dayOffset, shiftEndMinutes, startOfDay, workDayKey, workDayStart } from "./time";
 import {
   isHhmm,
   PRESENCE_LABEL,
@@ -25,6 +25,8 @@ export interface ActivityContext {
   source: Source;
   actorId?: Id | null;
   rawText?: string | null;
+  /** rawText was written in a group, so it isn't private. */
+  rawInGroup?: boolean;
   aiConfidence?: number | null;
   /** Team the action happened in, e.g. the team whose Telegram group the message came from. */
   teamId?: Id | null;
@@ -105,6 +107,7 @@ export async function logActivity(
     actor: hidden ? null : (ctx.actorId ?? entry.user ?? null),
     source: ctx.source,
     rawText: ctx.rawText ?? null,
+    rawInGroup: ctx.rawInGroup ?? false,
     aiConfidence: ctx.aiConfidence ?? null,
   });
 }
@@ -436,18 +439,26 @@ export async function addEodNote(userId: Id, text: string, ctx: ActivityContext)
 export async function closeForgottenDays(defaultShiftEnd: string) {
   await connectDB();
   const tz = appTimeZone();
-  const todayStart = startOfDay(dayKey(new Date(), tz), tz);
-  const open = await User.find({ presence: { $ne: "offline" }, presenceSince: { $lt: todayStart } }).select("_id lastSeenAt presenceSince");
+  const now = new Date();
+  const open = await User.find({ presence: { $ne: "offline" } }).select("_id lastSeenAt presenceSince");
+  if (!open.length) return 0;
+  const teams = await Team.find({ "members.user": { $in: open.map((u) => u._id) } }).select("members.user shiftStart shiftEnd").lean();
+  let closed = 0;
   for (const u of open) {
-    const day = dayKey(u.presenceSince, tz);
-    const ends = (await Team.find({ "members.user": u._id }).select("shiftEnd").lean()).map((t) => t.shiftEnd).filter(isHhmm);
-    const [h, m] = (ends.sort().pop() ?? defaultShiftEnd).split(":").map(Number);
-    const shiftEndAt = startOfDay(day, tz).getTime() + (h * 60 + m) * 60_000;
-    const dayEnd = startOfDay(addDays(day, 1), tz).getTime() - 60_000;
+    // The latest-ending shift among their teams. A night shift's day runs past midnight, so nobody is signed off mid-shift.
+    const shift = teams
+      .filter((t) => isHhmm(t.shiftEnd) && t.members.some((m) => String(m.user) === String(u._id)))
+      .map((t) => ({ end: shiftEndMinutes(t.shiftStart, t.shiftEnd!), offset: dayOffset(t.shiftStart, t.shiftEnd) }))
+      .sort((a, b) => b.end - a.end)[0] ?? { end: shiftEndMinutes(null, defaultShiftEnd), offset: 0 };
+    const day = workDayKey(u.presenceSince, tz, shift.offset);
+    if (day >= workDayKey(now, tz, shift.offset)) continue;
+    const shiftEndAt = startOfDay(day, tz).getTime() + shift.end * 60_000;
+    const dayEnd = workDayStart(addDays(day, 1), tz, shift.offset).getTime() - 60_000;
     const endedAt = Math.min(dayEnd, Math.max(shiftEndAt, u.presenceSince.getTime(), u.lastSeenAt?.getTime() ?? 0));
     await setPresence(u._id, "offline", "Day ended", { source: "system" }, { endedAt: new Date(endedAt).toISOString() });
+    closed++;
   }
-  return open.length;
+  return closed;
 }
 
 function clampProgress(n: number) {

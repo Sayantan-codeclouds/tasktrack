@@ -1,7 +1,8 @@
 ﻿import { NextResponse } from "next/server";
 import { withUser } from "@/lib/api";
 import { ActivityLog } from "@/lib/models/ActivityLog";
-import { buildLogFilter } from "@/lib/logQuery";
+import { getImpersonatorId } from "@/lib/auth";
+import { buildLogFilter, readableRawText } from "@/lib/logQuery";
 import { hiddenIdsFor } from "@/lib/admin";
 
 export const dynamic = "force-dynamic";
@@ -15,32 +16,33 @@ export const GET = withUser(async (req, { user }) => {
   const q = new URL(req.url).searchParams;
   const limit = Math.min(Math.max(Number(q.get("limit")) || 30, 1), 100);
   const hideUserIds = await hiddenIdsFor(user);
+  const readerId = (await getImpersonatorId()) ? null : String(user._id);
 
   // summary=1 → counts per activity type for the filters (no paging).
   if (q.get("summary") === "1") {
     const rows = await ActivityLog.aggregate<{ _id: string; n: number }>([
       // .cast() turns id strings into ObjectIds — aggregate() doesn't do that by itself.
-      { $match: ActivityLog.find(buildLogFilter(q, { withCursor: false, hideUserIds })).cast() },
+      { $match: ActivityLog.find(buildLogFilter(q, { withCursor: false, hideUserIds, readerId })).cast() },
       { $group: { _id: "$type", n: { $sum: 1 } } },
     ]);
     return NextResponse.json({ byType: Object.fromEntries(rows.map((r) => [r._id, r.n])) });
   }
 
   const [logs, total] = await Promise.all([
-    ActivityLog.find(buildLogFilter(q, { hideUserIds }))
+    ActivityLog.find(buildLogFilter(q, { hideUserIds, readerId }))
       .sort({ createdAt: -1 })
       .limit(limit + 1)
       .populate("user", "name")
       .populate("actor", "name")
       .populate("task", "title")
       .lean(),
-    q.get("count") === "1" ? ActivityLog.countDocuments(buildLogFilter(q, { withCursor: false, hideUserIds })) : null,
+    q.get("count") === "1" ? ActivityLog.countDocuments(buildLogFilter(q, { withCursor: false, hideUserIds, readerId })) : null,
   ]);
 
   const hasMore = logs.length > limit;
   const page = hasMore ? logs.slice(0, limit) : logs;
   return NextResponse.json({
-    logs: page,
+    logs: page.map((l) => ({ ...l, rawText: readableRawText(l, l.actor?._id, readerId) })),
     nextCursor: hasMore ? page[page.length - 1].createdAt : null,
     ...(total !== null ? { total } : {}),
   });

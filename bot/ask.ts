@@ -7,6 +7,23 @@ import { POSITION_LABEL, PRESENCE_LABEL, PRIORITY_LABEL, TASK_STATUS_LABEL, tick
 import { adminUserIds } from "../src/lib/admin";
 import { overseenTeamIds } from "../src/lib/oversight";
 import { teamIdsForUser } from "../src/lib/teams";
+import { dayKey } from "../src/lib/time";
+
+const FILLER = new Set("the and for you what who how are was were with this that from have has can its it's our his her their please ticket tickets task tasks done open work working status progress today about make update need".split(" "));
+/** The words worth matching tickets on. */
+export const wordsOf = (text: string) => [...new Set(text.toLowerCase().match(/[\p{L}\p{M}\p{N}]{3,}/gu) ?? [])].filter((w) => !FILLER.has(w));
+/** How many of `words` a text has ("checkouts" matches "checkout"). */
+export function overlap(text: string, words: string[]) {
+  const own = wordsOf(text);
+  return words.filter((w) => own.some((o) => o === w || (w.length > 3 && o.length > 3 && (o.startsWith(w) || w.startsWith(o))))).length;
+}
+
+/** As many lines as fit, saying how many didn't. */
+function fit(lines: string[]) {
+  let used = 0;
+  const kept = lines.filter((l) => (used += l.length) <= MAX_TICKET_CHARS);
+  return [...kept, ...(kept.length < lines.length ? [`(${lines.length - kept.length} more not listed here; COUNTS includes them)`] : [])].join("\n");
+}
 
 /**
  * How far back recent updates go, and how much goes to the AI. Kept small: Groq's free tier allows ~8,000
@@ -14,20 +31,24 @@ import { teamIdsForUser } from "../src/lib/teams";
  */
 const UPDATE_DAYS = 2;
 const DONE_DAYS = 14;
-const MAX_TASKS = 120;
+const MAX_TASKS = 500;
 const MAX_UPDATES = 40;
+/** Everything after the ticket list is short; this keeps a whole-company question under a model's limit. */
+const MAX_TICKET_CHARS = 11_000;
+
+/** The group's team; in a private chat, their own teams plus the ones they oversee. Null means every team. */
+export async function visibleTeamIds(asker: IUser, groupTeamId: Types.ObjectId | null): Promise<string[] | null> {
+  if (groupTeamId) return [String(groupTeamId)];
+  const overseen = await overseenTeamIds({ _id: asker._id, role: asker.role, position: asker.position ?? null });
+  return overseen === null ? null : [...new Set([...(await teamIdsForUser(asker._id)), ...overseen])];
+}
 
 /**
  * Everything the asker may see, as text for the AI to answer from: their teams (the group's team in a group;
  * in a private chat their own teams plus the ones they oversee), the people, the tickets and recent updates.
  */
-export async function askContext(asker: IUser, groupTeamId: Types.ObjectId | null, howTo: string | null, timeZone: string) {
-  let teamIds: string[] | null;
-  if (groupTeamId) teamIds = [String(groupTeamId)];
-  else {
-    const overseen = await overseenTeamIds({ _id: asker._id, role: asker.role, position: asker.position ?? null });
-    teamIds = overseen === null ? null : [...new Set([...(await teamIdsForUser(asker._id)), ...overseen])];
-  }
+export async function askContext(asker: IUser, groupTeamId: Types.ObjectId | null, howTo: string | null, timeZone: string, question = "") {
+  const teamIds = await visibleTeamIds(asker, groupTeamId);
   const hidden = new Set(await adminUserIds());
 
   const teams = await Team.find(teamIds ? { _id: { $in: teamIds } } : {})
@@ -60,9 +81,20 @@ export async function askContext(asker: IUser, groupTeamId: Types.ObjectId | nul
   const open = await Task.find({ ...where, status: { $ne: "done" } }).sort({ updatedAt: -1 }).limit(MAX_TASKS).lean();
   const done = await Task.find({ ...where, status: "done", completedAt: { $gte: since } })
     .sort({ completedAt: -1 })
-    .limit(Math.max(20, MAX_TASKS - open.length))
+    .limit(100)
     .lean();
-  const tasks = [...open, ...done];
+  const today = dayKey(new Date(), timeZone);
+  const overdue = (t: { status: string; dueDate?: Date | null }) => t.status !== "done" && !!t.dueDate && t.dueDate.toISOString().slice(0, 10) < today;
+  // If they don't all fit, the ones the question names stay, then the overdue ones, then the newest.
+  const words = wordsOf(question);
+  const weight = (t: (typeof open)[number]) =>
+    overlap(`${ticketKey(t.number)} ${t.title} ${t.assignee ? (name.get(String(t.assignee)) ?? "") : ""}`, words) * 10 + (overdue(t) ? 2 : 0) + (t.status === "done" ? 0 : 1);
+  const tasks = [...open, ...done].map((t, i) => ({ t, i })).sort((a, b) => weight(b.t) - weight(a.t) || a.i - b.i).map(({ t }) => t);
+  const count = (list: typeof open) => `${list.length} open (${list.filter((t) => t.status === "in_progress").length} in progress, ${list.filter((t) => t.status === "blocked").length} blocked, ${list.filter(overdue).length} overdue)`;
+  const counts = [
+    `All: ${count(open)} · done today: ${done.filter((t) => t.completedAt && dayKey(t.completedAt, timeZone) === today).length} · done in the last ${DONE_DAYS} days: ${done.length}`,
+    ...people.map((p) => `${p.name}: ${count(open.filter((t) => [t.assignee, ...(t.collaborators ?? [])].some((id) => String(id) === String(p._id))))}`),
+  ];
   const who = (id?: Types.ObjectId | null) => (id ? (name.get(String(id)) ?? "someone outside these teams") : "unassigned");
 
   const updates = await ActivityLog.find({
@@ -99,14 +131,14 @@ export async function askContext(asker: IUser, groupTeamId: Types.ObjectId | nul
           `• ${p.name}${p.position ? ` — ${POSITION_LABEL[p.position]}` : ""} · ${PRESENCE_LABEL[p.presence]} since ${time(p.presenceSince)}${p.presenceNote ? ` ("${p.presenceNote}")` : ""}`,
       )
       .join("\n")}`,
+    `COUNTS:\n${counts.map((c) => `• ${c}`).join("\n")}`,
     `TICKETS (open, and done in the last ${DONE_DAYS} days):\n${
-      tasks
-        .map((t) =>
+      fit(tasks.map((t) =>
           [
             `• ${ticketKey(t.number)} "${t.title}"`,
             t.status === "done" ? `Done${t.completedAt ? ` ${time(t.completedAt)}` : ""}` : `${TASK_STATUS_LABEL[t.status]} ${t.progress}%`,
             `${who(t.assignee)}${t.collaborators?.length ? ` + ${t.collaborators.map(who).join(", ")}` : ""}`,
-            t.dueDate ? `due ${day(t.dueDate)}` : null,
+            t.dueDate ? `due ${day(t.dueDate)}${overdue(t) ? " OVERDUE" : ""}` : null,
             t.priority === "high" || t.priority === "urgent" ? PRIORITY_LABEL[t.priority] : null,
             teams.length > 1 && t.team ? teamName.get(String(t.team)) : null,
             `updated ${time(t.updatedAt)}`,
@@ -114,8 +146,8 @@ export async function askContext(asker: IUser, groupTeamId: Types.ObjectId | nul
           ]
             .filter(Boolean)
             .join(" · "),
-        )
-        .join("\n") || "(none)"
+        ),
+      ) || "(none)"
     }`,
     `RECENT UPDATES (last ${UPDATE_DAYS} days, newest first):\n${updates.map((u) => `• ${time(u.createdAt)} — ${u.message}`).join("\n") || "(none)"}`,
     howTo ? `HOW TO USE:\n${howTo}` : null,

@@ -32,6 +32,11 @@ export interface IUser {
   resetTokenExpires?: Date | null;
   /** Bumped to sign out every existing session (e.g. after a password reset). */
   sessionVersion?: number;
+  /** When they proved the email is theirs (emailed code, or Google). null = never checked. */
+  emailVerifiedAt?: Date | null;
+  verifyCodeHash?: string | null;
+  verifyCodeExpires?: Date | null;
+  verifyCodeSentAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -59,6 +64,10 @@ const UserSchema = new Schema<IUser>(
     resetTokenHash: { type: String, default: null, select: false },
     resetTokenExpires: { type: Date, default: null },
     sessionVersion: { type: Number, default: 0 },
+    emailVerifiedAt: { type: Date, default: null },
+    verifyCodeHash: { type: String, default: null, select: false },
+    verifyCodeExpires: { type: Date, default: null },
+    verifyCodeSentAt: { type: Date, default: null },
   },
   { timestamps: true },
 );
@@ -67,6 +76,8 @@ UserSchema.index(
   { telegramId: 1 },
   { unique: true, partialFilterExpression: { telegramId: { $type: "string" } } },
 );
+// The tracker looks up the latest change on every poll.
+UserSchema.index({ updatedAt: -1 });
 UserSchema.index({ linkCode: 1 }, { sparse: true });
 UserSchema.index({ googleId: 1 }, { unique: true, partialFilterExpression: { googleId: { $type: "string" } } });
 

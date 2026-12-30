@@ -70,11 +70,15 @@ export default function AuthForm({
   const [error, setError] = useState<string | null>(initialError ? (GOOGLE_ERRORS[initialError] ?? "Sign-in failed.") : null);
   const [busy, setBusy] = useState(false);
   const isRegister = mode === "register";
+  // null = not asked. Otherwise what they've typed of the code we emailed.
+  const [code, setCode] = useState<string | null>(null);
+  const [resent, setResent] = useState(false);
   const mismatch = isRegister && form.confirm.length > 0 && form.confirm !== form.password;
   const pw = strength(form.password);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
+    if (code !== null) return signIn(code);
     if (isRegister && form.password !== form.confirm) {
       setError("Passwords don't match");
       return;
@@ -82,19 +86,46 @@ export default function AuthForm({
     setBusy(true);
     setError(null);
     try {
-      const res = await api<{ telegramLinked?: boolean }>(`/api/auth/${mode}`, {
+      const res = await api<{ telegramLinked?: boolean; needCode?: boolean }>(`/api/auth/${mode}`, {
         method: "POST",
         json: isRegister
           ? { name: form.name, email: form.email, password: form.password, confirmPassword: form.confirm, position: form.position || undefined }
           : { email: form.email, password: form.password },
       });
-      // Not on Telegram yet → Profile, which walks them through linking it.
-      router.replace(res.telegramLinked ? "/tracker" : "/profile?connect=telegram");
-      router.refresh();
+      if (res.needCode) {
+        setCode("");
+        setBusy(false);
+        return;
+      }
+      enter(res.telegramLinked);
     } catch (err) {
       setError((err as Error).message);
       setBusy(false);
     }
+  }
+
+  /** With the emailed code — or without one, to have a new code sent. */
+  async function signIn(withCode: string | null) {
+    setBusy(true);
+    setError(null);
+    setResent(false);
+    try {
+      const res = await api<{ telegramLinked?: boolean; needCode?: boolean }>("/api/auth/login", {
+        method: "POST",
+        json: { email: form.email, password: form.password, code: withCode ?? undefined },
+      });
+      if (!res.needCode) return enter(res.telegramLinked);
+      setResent(true);
+    } catch (err) {
+      setError((err as Error).message);
+    }
+    setBusy(false);
+  }
+
+  function enter(telegramLinked?: boolean) {
+    // Not on Telegram yet → Profile, which walks them through linking it.
+    router.replace(telegramLinked ? "/tracker" : "/profile?connect=telegram");
+    router.refresh();
   }
 
   const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
@@ -131,13 +162,46 @@ export default function AuthForm({
             <div className="mb-5 flex h-11 w-11 items-center justify-center rounded-xl bg-accent text-white shadow-lg shadow-accent/30 lg:hidden">
               <TelegramIcon className="h-5 w-5" />
             </div>
-            <h1 className="text-2xl font-semibold tracking-tight">{isRegister ? "Create your account" : "Welcome back"}</h1>
+            <h1 className="text-2xl font-semibold tracking-tight">{code !== null ? "Check your email" : isRegister ? "Create your account" : "Welcome back"}</h1>
             <p className="mt-1.5 text-sm text-muted">
-              {isRegister ? "Then link your Telegram to start tracking." : "Sign in to see your team’s live board."}
+              {code !== null ? `We sent a 6-character code to ${form.email}.` : isRegister ? "Then link your Telegram to start tracking." : "Sign in to see your team’s live board."}
             </p>
           </div>
 
-          <form onSubmit={submit} className="space-y-4">
+          {code !== null && (
+            <form onSubmit={submit} className="space-y-4">
+              <div>
+                <label className="label" htmlFor="code">Code</label>
+                <input
+                  id="code"
+                  className="input text-center text-lg tracking-[0.4em] uppercase"
+                  value={code}
+                  onChange={(e) => setCode(e.target.value)}
+                  required
+                  autoFocus
+                  maxLength={8}
+                  autoComplete="one-time-code"
+                  spellCheck={false}
+                />
+                <p className="mt-1.5 text-xs text-muted">It works for 15 minutes. Check your spam folder if it isn&apos;t there.</p>
+              </div>
+              {error && <p className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger" role="alert">{error}</p>}
+              {resent && <p className="text-sm text-online" role="status">A code is on its way. You can ask for a new one once a minute.</p>}
+              <button className="btn-primary w-full py-2.5" disabled={busy || !code.trim()}>
+                {busy && <Spinner />}
+                Continue
+              </button>
+              <div className="flex justify-between text-sm">
+                <button type="button" className="font-medium text-accent hover:underline" disabled={busy} onClick={() => signIn(null)}>
+                  Send a new code
+                </button>
+                <button type="button" className="text-muted hover:underline" onClick={() => { setCode(null); setError(null); }}>
+                  Back
+                </button>
+              </div>
+            </form>
+          )}
+          <form onSubmit={submit} className="space-y-4" hidden={code !== null}>
             {googleEnabled && (
               <>
                 <a href="/api/auth/google" className="btn-ghost w-full py-2.5">
