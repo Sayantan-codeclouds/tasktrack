@@ -76,6 +76,16 @@ export interface Refs {
   foreign: Set<string>;
 }
 
+/** Work for, or shared with, someone who isn't among the people here. */
+export const namesStranger = (actions: AiAction[], refs: Refs) => {
+  const unknown = (ref?: string | null) => Boolean(ref) && !refs.members.some((m) => m.ref === ref);
+  return actions.some(
+    (a) =>
+      (a.type === "create_task" && (unknown(a.assignee) || a.collaborators?.some(unknown))) ||
+      (a.type === "update_task" && (unknown(a.assignee) || a.addPeople?.some(unknown) || a.removePeople?.some(unknown))),
+  );
+};
+
 /** The AI's actions with its refs looked up. Anything about a ticket that isn't there is dropped. */
 export function toChanges(actions: AiAction[], refs: Refs): Change[] {
   const taskId = (ref: string) => {
@@ -118,6 +128,8 @@ export function toChanges(actions: AiAction[], refs: Refs): Change[] {
         ];
       }
       case "create_task":
+        // For someone unknown: not made, rather than quietly given to the sender.
+        if (a.assignee && !personId(a.assignee)) return [];
         return [
           {
             type: a.type,
