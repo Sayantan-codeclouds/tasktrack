@@ -5,7 +5,7 @@ import { Team } from "./models/Team";
 import { Task } from "./models/Task";
 import { ActivityLog } from "./models/ActivityLog";
 import { POSITION_LABEL, TASK_STATUS, ticketKey, type Position, type TaskStatus } from "./constants";
-import { addDays, appTimeZone, dayKey, startOfDay, weekdayOf, weekStart } from "./time";
+import { addDays, appTimeZone, dayOffset, startOfDay, weekdayOf, weekStart, workDayKey, workDayStart } from "./time";
 import { presenceChangeAt, reportWorkDays, type Period } from "./reports";
 
 // One person's EOD (a day) or EOW (a week — simply that week's EODs, plus totals),
@@ -81,9 +81,6 @@ export async function buildPersonReport(userId: string, period: Period, date: st
   const from = period === "day" ? date : weekStart(date);
   const dayList = period === "day" ? [date] : Array.from({ length: 7 }, (_, i) => addDays(from, i));
   const to = dayList[dayList.length - 1];
-  const start = startOfDay(from, tz);
-  const end = startOfDay(addDays(to, 1), tz);
-  const clipEnd = new Date(Math.min(end.getTime(), Date.now()));
   const workDays = reportWorkDays();
 
   const teams = await Team.find({ $or: [{ "members.user": id }, { lead: id }, { manager: id }] })
@@ -92,6 +89,12 @@ export async function buildPersonReport(userId: string, period: Period, date: st
     .lean();
   const shiftTeam = teams.find((t) => t.shiftStart && t.shiftEnd);
   const shift = shiftTeam ? { start: shiftTeam.shiftStart!, end: shiftTeam.shiftEnd! } : null;
+  // A night shift counts as the day it started on.
+  const offset = dayOffset(shift?.start, shift?.end);
+  const startOf = (ymd: string) => workDayStart(ymd, tz, offset);
+  const start = startOf(from);
+  const end = startOf(addDays(to, 1));
+  const clipEnd = new Date(Math.min(end.getTime(), Date.now()));
 
   const days = new Map<string, PersonDay>(
     dayList.map((d) => [
@@ -99,7 +102,7 @@ export async function buildPersonReport(userId: string, period: Period, date: st
       { day: d, workDay: workDays.includes(weekdayOf(d)), firstOnline: null, lastOffline: null, lastActive: null, onlineMinutes: 0, breakMinutes: 0, lateBy: null, tickets: [], eodNotes: [], timeline: [] },
     ]),
   );
-  const dayOf = (at: Date) => days.get(dayKey(at, tz));
+  const dayOf = (at: Date) => days.get(workDayKey(at, tz, offset));
 
   const logs = await ActivityLog.find({ createdAt: { $gte: start, $lt: end }, $or: [{ actor: id }, { user: id }] })
     .sort({ createdAt: 1 })
@@ -183,8 +186,8 @@ export async function buildPersonReport(userId: string, period: Period, date: st
     const add = (until: number) => {
       if (until <= since || (state !== "online" && state !== "break")) return;
       for (const d of days.values()) {
-        const ds = startOfDay(d.day, tz).getTime();
-        const de = startOfDay(addDays(d.day, 1), tz).getTime();
+        const ds = startOf(d.day).getTime();
+        const de = startOf(addDays(d.day, 1)).getTime();
         const ms = Math.min(until, de) - Math.max(since, ds);
         if (ms <= 0) continue;
         if (state === "online") d.onlineMinutes += ms / 60000;

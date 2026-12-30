@@ -3,7 +3,10 @@ import { z } from "zod";
 import { connectDB } from "@/lib/db";
 import { User } from "@/lib/models/User";
 import { isBlocked } from "@/lib/models/BlockedIdentity";
-import { hashPassword, startSession } from "@/lib/auth";
+import { startSession } from "@/lib/auth";
+import { needsEmailCode, sendEmailCode } from "@/lib/emailVerify";
+import { hashPassword } from "@/lib/password";
+import { clientIp, takeAttempt } from "@/lib/rateLimit";
 import { handleError, jsonError } from "@/lib/api";
 import { logActivity } from "@/lib/services";
 import { isAdminEmail, roleForNewUser } from "@/lib/admin";
@@ -24,6 +27,7 @@ const Body = z
 export async function POST(req: Request) {
   try {
     const body = Body.parse(await req.json());
+    if (!(await takeAttempt(`register:ip:${clientIp(req)}`, 30, 60 * 60_000)).ok) return jsonError("Too many new accounts from here. Try again in an hour.", 429);
     await connectDB();
 
     const count = await User.estimatedDocumentCount();
@@ -49,7 +53,6 @@ export async function POST(req: Request) {
       position: direct ? body.position : null,
       requestedPosition: body.position && !direct ? body.position : null,
     });
-    await startSession(user);
     await logActivity(
       {
         type: "login",
@@ -62,6 +65,17 @@ export async function POST(req: Request) {
       },
       { source: "web" },
     );
+    if (needsEmailCode(user)) {
+      // Not signed in until they type the code we email (see /api/auth/login).
+      try {
+        await sendEmailCode(user);
+      } catch (err) {
+        console.error("[mail] couldn't send a sign-up code:", (err as Error).message);
+        return jsonError("Your account is ready, but we couldn't email your code. Sign in in a few minutes to get one.", 502);
+      }
+      return NextResponse.json({ needCode: true });
+    }
+    await startSession(user);
     return NextResponse.json({ ok: true, pendingApproval: Boolean(user.requestedPosition) });
   } catch (err) {
     return handleError(err);

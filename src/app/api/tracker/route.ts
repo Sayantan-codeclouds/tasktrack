@@ -5,6 +5,8 @@ import { Task } from "@/lib/models/Task";
 import { Team } from "@/lib/models/Team";
 import { ensureTicketNumbers } from "@/lib/services";
 import { hiddenIdsFor } from "@/lib/admin";
+import { appTimeZone, dayKey, startOfDay } from "@/lib/time";
+import { trackerVersion } from "@/lib/trackerVersion";
 
 export const dynamic = "force-dynamic";
 
@@ -13,9 +15,13 @@ const DONE_WINDOW_DAYS = 30;
 // Tasks created before ticket numbers existed get numbered once per server start.
 let backfilled: Promise<unknown> | null = null;
 
-export const GET = withUser(async (_req, { user }) => {
+/** GET /api/tracker[?v=<version>] — the whole board, or just { unchanged: true } if nothing has changed since that version. */
+export const GET = withUser(async (req, { user }) => {
   backfilled ??= ensureTicketNumbers().catch(() => (backfilled = null));
   await backfilled;
+  // Read before the data: a change in between is then picked up by the next poll.
+  const version = await trackerVersion(user);
+  if (new URL(req.url).searchParams.get("v") === version) return NextResponse.json({ unchanged: true });
   const doneSince = new Date(Date.now() - DONE_WINDOW_DAYS * 86_400_000);
 
   const hidden = new Set(await hiddenIdsFor(user));
@@ -61,8 +67,8 @@ export const GET = withUser(async (_req, { user }) => {
     .filter((t) => t.members.some((m) => String(m.user) === me) || String(t.lead ?? "") === me || String(t.manager ?? "") === me)
     .map((t) => String(t._id));
 
-  const startOfDay = new Date();
-  startOfDay.setHours(0, 0, 0, 0);
+  const tz = appTimeZone();
+  const today = startOfDay(dayKey(new Date(), tz), tz);
 
   const openByUser = new Map<string, number>();
   for (const t of tasks) {
@@ -77,6 +83,7 @@ export const GET = withUser(async (_req, { user }) => {
   }
 
   return NextResponse.json({
+    version,
     me: { _id: String(user._id), role: user.role, position: user.position ?? null, teamIds: myTeamIds },
     members: members.map((m) => ({ ...m, openTasks: openByUser.get(String(m._id)) ?? 0 })),
     tasks,
@@ -98,7 +105,7 @@ export const GET = withUser(async (_req, { user }) => {
       offline: members.filter((m) => m.presence === "offline").length,
       inProgress: tasks.filter((t) => t.status === "in_progress").length,
       blocked: tasks.filter((t) => t.status === "blocked").length,
-      doneToday: tasks.filter((t) => t.completedAt && t.completedAt >= startOfDay).length,
+      doneToday: tasks.filter((t) => t.completedAt && t.completedAt >= today).length,
     },
   });
 });

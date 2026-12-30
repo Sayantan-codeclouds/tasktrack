@@ -1,27 +1,20 @@
 import { NextResponse } from "next/server";
-import { z } from "zod";
-import { connectDB } from "@/lib/db";
-import { User } from "@/lib/models/User";
-import { startSession, verifyPassword } from "@/lib/auth";
-import { handleError, jsonError } from "@/lib/api";
+import { startSession } from "@/lib/auth";
+import { handleError } from "@/lib/api";
+import { LoginBody, passwordLogin } from "@/lib/passwordLogin";
 import { isAdminEmail } from "@/lib/admin";
-
-const Body = z.object({
-  email: z.email("Enter a valid email"),
-  password: z.string().min(1, "Enter your password"),
-});
 
 /** POST /api/auth/admin-login — the admin's own sign-in (/admin/login). Anyone else gets the same answer as a wrong password. */
 export async function POST(req: Request) {
   try {
-    const body = Body.parse(await req.json());
-    await connectDB();
-    const user = await User.findOne({ email: body.email.toLowerCase() });
-    const admin = user && (user.role === "admin" || isAdminEmail(user.email));
-    if (!user || !admin || !user.passwordHash || !(await verifyPassword(body.password, user.passwordHash))) {
-      // Same message (and a short pause) whatever was wrong: it doesn't say which accounts exist or are admin.
-      await new Promise((r) => setTimeout(r, 600));
-      return jsonError("Wrong email or password", 401);
+    // Same message (and a short pause) whatever was wrong: it doesn't say which accounts exist or are admin.
+    const { user, error } = await passwordLogin(req, LoginBody.parse(await req.json()), {
+      allow: (u) => u.role === "admin" || isAdminEmail(u.email),
+      hideWhy: true,
+    });
+    if (error) {
+      if (error.status === 401) await new Promise((r) => setTimeout(r, 600));
+      return error;
     }
     if (user.role !== "admin") {
       user.role = "admin";

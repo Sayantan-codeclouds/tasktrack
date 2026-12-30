@@ -10,6 +10,7 @@ import {
   TASK_STATUS_LABEL,
   canDeleteAnyTicket,
   canEditTicket,
+  isManagerOrAbove,
   type Position,
   type Priority,
   type TaskStatus,
@@ -48,10 +49,13 @@ export default function TaskModal({ task, members, teams, defaultTeamId, me, onC
     });
   const canDelete = !isNew && (canDeleteAnyTicket(me) || task.createdBy?._id === me._id);
 
+  // Tickets go in your own teams (Managers: any). A ticket's current team always stays selectable.
+  const teamChoices = teams.filter((t) => isManagerOrAbove(me) || me.teamIds.includes(t._id) || t._id === task?.team);
+
   const [form, setForm] = useState({
     title: task?.title ?? "",
     description: task?.description ?? "",
-    teamId: (task ? task.team : defaultTeamId) ?? "",
+    teamId: (task ? task.team : teamChoices.find((t) => t._id === defaultTeamId)?._id) ?? "",
     assigneeId: task?.assignee?._id ?? me._id,
     collaboratorIds: (task?.collaborators ?? []).map((c) => c._id),
     dueDate: task?.dueDate ? task.dueDate.slice(0, 10) : "",
@@ -172,12 +176,12 @@ export default function TaskModal({ task, members, teams, defaultTeamId, me, onC
                 <textarea id="t-desc" className="input min-h-20 resize-y" value={form.description} onChange={set("description")} />
               </div>
               <div className="grid gap-4 sm:grid-cols-2">
-                {teams.length > 0 && (
+                {teamChoices.length > 0 && (
                   <div className="sm:col-span-2">
                     <label className="label" htmlFor="t-team">Team</label>
                     <select id="t-team" className="input" value={form.teamId} onChange={set("teamId")}>
                       <option value="">No team</option>
-                      {teams.map((t) => (
+                      {teamChoices.map((t) => (
                         <option key={t._id} value={t._id}>
                           {t.name}
                         </option>

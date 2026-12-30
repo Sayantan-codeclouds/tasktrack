@@ -12,20 +12,19 @@ import {
   PRESENCE_LABEL,
   TASK_STATUS_LABEL,
   canDeleteAnyTicket,
-  canEditTicket,
   isManagerOrAbove,
   rankOf,
   ticketKey,
   type Position,
   type Presence,
-  type Priority,
 } from "../src/lib/constants";
-import { addEodNote, createTask, deleteTask, logActivity, setPresence, updateTask, type ActivityContext } from "../src/lib/services";
+import { addEodNote, createTask, deleteTask, logActivity, setPresence, updateTask } from "../src/lib/services";
 import { buildTeamReport, formatReportText } from "../src/lib/reports";
 import { buildEodPage, eodFileName, markEodDownloaded, type EodPage } from "../src/lib/eod";
 import { renderEodPdf } from "../src/lib/eodPdf";
 import { adminUserIds } from "../src/lib/admin";
-import { appTimeZone, dayKey, formatDay } from "../src/lib/time";
+import { addDays, formatDay } from "../src/lib/time";
+import { PendingQuestion, type IPendingQuestion } from "../src/lib/models/PendingQuestion";
 import {
   addMember,
   addPending,
@@ -36,11 +35,15 @@ import {
   removePending,
   teamForChat,
   teamIdsForUser,
+  todayForTeam,
+  todayForUser,
   unlinkTeamChat,
   type TelegramPerson,
 } from "../src/lib/teams";
 import { answerQuestion, interpretMessage } from "./ai";
-import { askContext } from "./ask";
+import { askContext, overlap, visibleTeamIds, wordsOf } from "./ask";
+import { applyChanges, describeChanges, formatDue, ticket, toChanges, type Change, type Refs } from "./changes";
+import { recall, remember, type Turn } from "./memory";
 import { createResetLink } from "../src/lib/passwordReset";
 import { buildTeamPack, sendTeamPack } from "./scheduler";
 import { overseenTeams } from "../src/lib/oversight";
@@ -107,12 +110,6 @@ async function openTasksFor(userId: Types.ObjectId) {
     .lean();
 }
 
-function formatDue(d?: Date | null) {
-  return d
-    ? new Date(d).toLocaleDateString("en-GB", { weekday: "short", day: "numeric", month: "short", timeZone: "UTC" })
-    : null;
-}
-
 async function react(ctx: Context, emoji: "👍" | "🤔" | "✍") {
   try {
     await ctx.react(emoji);
@@ -121,30 +118,10 @@ async function react(ctx: Context, emoji: "👍" | "🤔" | "✍") {
   }
 }
 
-/** "TT-12 Fix invoice bug" for bot replies. */
-const ticket = (t: { number?: number | null; title: string }) =>
-  t.number ? `${ticketKey(t.number)} ${t.title}` : t.title;
-
 type Deleter = { _id: Types.ObjectId; role: "admin" | "member"; position?: Position | null };
 /** Same rule as the website: the ticket's creator, or a Manager and above. */
 const mayDelete = (u: Deleter, t: { createdBy?: Types.ObjectId | null }) =>
   canDeleteAnyTicket({ _id: String(u._id), role: u.role, position: u.position ?? null }) || String(t.createdBy ?? "") === String(u._id);
-
-/** The website's edit rule, for tickets that aren't the sender's own. */
-async function mayEdit(
-  u: Deleter,
-  t: { team?: Types.ObjectId | null; assignee?: Types.ObjectId | null; createdBy?: Types.ObjectId | null; collaborators?: Types.ObjectId[] },
-) {
-  return canEditTicket(
-    { _id: String(u._id), role: u.role, position: u.position ?? null, teamIds: (await teamIdsForUser(u._id)).map(String) },
-    {
-      team: t.team ? String(t.team) : null,
-      assigneeId: t.assignee ? String(t.assignee) : null,
-      createdById: t.createdBy ? String(t.createdBy) : null,
-      collaboratorIds: (t.collaborators ?? []).map(String),
-    },
-  );
-}
 
 /** "Delete these tasks" → a confirm button first; nothing is deleted until it's tapped. */
 async function askToDelete(ctx: Context, user: Deleter, tasks: { number?: number | null; title: string; createdBy?: Types.ObjectId | null }[]) {
@@ -159,8 +136,6 @@ async function askToDelete(ctx: Context, user: Deleter, tasks: { number?: number
     reply_markup: new InlineKeyboard().text("🗑 Delete", `del:${allowed.map((t) => t.number).join(",")}`).text("Cancel", "del:no"),
   });
 }
-
-const PRIORITY_MARK: Partial<Record<Priority, string>> = { urgent: " 🔴 Urgent", high: " 🟠 High" };
 
 const notLinkedWarned = new Set<number>();
 async function warnNotLinked(ctx: Context) {
@@ -225,10 +200,6 @@ const argsOf = (ctx: Context) => (typeof ctx.match === "string" ? ctx.match.trim
 
 const isIn = (m: ChatMember) =>
   m.status === "member" || m.status === "administrator" || m.status === "creator" || (m.status === "restricted" && m.is_member);
-
-function escapeRegex(s: string) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
 
 // ---------- membership sync ----------
 
@@ -297,6 +268,36 @@ function looksLikeInstruction(text: string) {
   return key || list || (verb && /@\w{3,}/.test(text) && !text.includes("?"));
 }
 
+/** "ok", "haha", "👍": nothing for the tracker in it, so in a group it isn't worth one of the AI's limited requests. */
+const isChatter = (text: string) =>
+  !/[\p{L}\p{N}]/u.test(text) ||
+  /^(ok(ay)?|k|lol|lmao|(ha)+h?|he(he)+|hm+|thanks?( you| u)?( so much| a lot)?|thx|ty|tysm|np|no problem|welcome|cool|nice( one)?|great|awesome|perfect|wow|yes|yep|yeah|ya|no|nope|sure|noted|congrats|congratulations|same|true|right|exactly|good (one|job)|well done)[\s!.,)(:😀-🙏👍]*$/iu.test(text);
+
+/** How long after the bot's last words an untagged group message may still be part of the conversation. */
+const TALKING_MS = 10 * 60_000;
+
+/** Sounds like something was changed: only allowed out if something was. */
+const CLAIMS_A_CHANGE =
+  /^(done|updated|marked|created|added|assigned|deleted|moved|saved|noted down|all set)\b|\bI(['’]ve| have| just| already)* (updated|marked|created|added|assigned|reassigned|deleted|removed|moved|renamed|set|saved|changed|sent|notified|reminded|logged)\b/i;
+
+/**
+ * The tickets a single update could equally be about, going by the words used. Empty when it's clear: a ticket key, a reply
+ * to the ticket's message, words that fit one ticket best, or no title words at all ("make it 90", from the conversation).
+ */
+function lookalikes<T extends { _id: Types.ObjectId; title: string }>(changes: Change[], text: string, mine: T[], isReply: boolean): T[] {
+  const [c] = changes;
+  if (changes.length !== 1 || c.type !== "update_task" || isReply || /\bTT-\d+\b/i.test(text)) return [];
+  const words = wordsOf(text);
+  const chosen = mine.find((t) => String(t._id) === c.taskId);
+  const score = chosen ? overlap(chosen.title, words) : 0;
+  if (!score) return [];
+  const same = mine.filter((t) => overlap(t.title, words) >= score);
+  return same.length > 1 ? same.slice(0, 3) : [];
+}
+
+/** Only repeats the ✅ line that follows it ("Got it, updated to 85%."). */
+const REPEATS_THE_CHANGE = /%|\b(updat|mark|chang|mov|renam|revert|restor|(re)?assign|add|creat|set|saved?|logged)(e|ed|d|ing|s)?\b|\bdeadline|\bdue\b/i;
+
 const PRESENCE_MARK: Record<Presence, string> = { online: "🟢", break: "☕", offline: "🔴" };
 const APP_URL = process.env.APP_URL?.replace(/\/$/, "") || null;
 
@@ -341,6 +342,8 @@ Just talk normally — I'll understand things like:
 • "Finished the dashboard, logging off" → Done + Offline
 • "Tasks: 1. Badges 2. Hawaii shipping" → A ticket for each
 • "Badges, add @priya" → Priya added to that ticket
+• "Push it to Friday", "give it to Ravi", "make it urgent", "undo that" → I remember what we were talking about
+• If I'm not sure what you mean, I'll ask — tap an answer, or reply to my question
 • "Delete TT-31 and TT-32" (or "delete these" as a reply) → Deleted after you confirm; restore from the board's 🗑 Deleted column
 
 Ask me about the work and I'll answer from the tracker:
@@ -370,6 +373,12 @@ Commands (if you want to be exact) — or send /menu for buttons:
 /forgotpass — forgot your tracker password? I'll send you a reset link privately
 /link <CODE> — link your account, or connect this group to a team
 /chatid — show this chat's id`;
+
+/** The original message, for the activity log. Outside a group, only the person who wrote it can read it there. */
+const said = (ctx: Context, text: string | null | undefined) => ({
+  rawText: text ?? null,
+  rawInGroup: ctx.chat?.type === "group" || ctx.chat?.type === "supergroup",
+});
 
 export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) {
   const bot = new Bot(token, options?.botInfo ? { botInfo: options.botInfo } : undefined);
@@ -403,6 +412,7 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     if (!mine.length)
       return ctx.answerCallbackQuery({ text: tasks.length ? "Only the person who created these tickets, or a Manager, can delete them." : "Already deleted.", show_alert: true });
     for (const t of mine) await deleteTask(t._id, { source: "telegram", actorId: user._id, teamId: t.team ?? null });
+    await remember(ctx, null, `✅ Deleted ${mine.map((t) => ticket(t)).join(", ")}`);
     const left = tasks.filter((t) => !mine.includes(t));
     await ctx
       .editMessageText(
@@ -411,6 +421,40 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
       )
       .catch(() => {});
     await ctx.answerCallbackQuery();
+  });
+
+  // The answer buttons under a question the bot asked. Only the person it asked can answer, once.
+  bot.callbackQuery(/^q:([a-f0-9]{24}):(\d|no)$/, async (ctx) => {
+    const [, id, pick] = ctx.match;
+    const asked = await PendingQuestion.findById(id).lean();
+    if (!asked) {
+      await ctx.editMessageReplyMarkup().catch(() => {});
+      return ctx.answerCallbackQuery({ text: "This question was already answered or has expired." });
+    }
+    if (asked.telegramId !== String(ctx.from.id)) return ctx.answerCallbackQuery({ text: "This question is for whoever sent the message.", show_alert: true });
+    const user = await findSender(ctx);
+    if (!user) return ctx.answerCallbackQuery({ text: "Link your Telegram to the tracker first.", show_alert: true });
+    // Taking it out first means a double tap can't apply it twice.
+    if (!(await PendingQuestion.findOneAndDelete({ _id: asked._id }))) return ctx.answerCallbackQuery();
+    await ctx.answerCallbackQuery().catch(() => {});
+
+    const option = pick === "no" ? null : asked.options[Number(pick)];
+    if (!option) {
+      await ctx.editMessageText(`${asked.question}\n\n✖️ OK, nothing changed.`).catch(() => {});
+      await remember(ctx, null, "(They tapped No, so nothing was changed.)");
+      return;
+    }
+    const res = await applyChanges(
+      ctx,
+      user,
+      option.actions as Change[],
+      { source: "telegram", actorId: user._id, ...said(ctx, asked.text), aiConfidence: asked.confidence, teamId: asked.team ?? null },
+      { chatId: asked.chatId, messageId: asked.sourceMessageId },
+    );
+    const outcome = [...res.done, ...res.problems].join("\n") || (res.applied || res.toDelete.length ? `✅ ${option.label}` : "Nothing needed changing.");
+    await ctx.editMessageText(`${asked.question}\n\n${outcome}`).catch(() => {});
+    await remember(ctx, null, [...res.created, ...res.done, ...res.problems].join("\n") || null);
+    if (res.toDelete.length) await askToDelete(ctx, user, res.toDelete);
   });
 
   bot.callbackQuery(/^m:(\w+)$/, async (ctx) => {
@@ -516,7 +560,7 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     if (!user) return NOT_LINKED;
     await touch(user, ctx);
     await ensureMember(scope.team, user);
-    await setPresence(user._id, presence, note, { source: "telegram", rawText, teamId: scope.team?._id });
+    await setPresence(user._id, presence, note, { source: "telegram", ...said(ctx, rawText), teamId: scope.team?._id });
     return `${PRESENCE_MARK[presence]} You're ${PRESENCE_LABEL[presence].toLowerCase()}`;
   }
 
@@ -572,14 +616,15 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     await touch(user, ctx);
     await ensureMember(scope.team, user);
     const [idx, pct, ...note] = argsOf(ctx).split(/\s+/);
-    const percent = Number(String(pct ?? "").replace("%", ""));
-    if (!Number.isFinite(percent)) return ctx.reply("Usage: /progress <ticket #> <percent> [note]");
+    // No number is a mistake, not 0%.
+    const percent = pct ? Number(pct.replace("%", "")) : NaN;
+    if (!Number.isFinite(percent) || percent < 0 || percent > 100) return ctx.reply("Usage: /progress <ticket #> <percent> [note]");
     const task = await taskByIndex(ctx, user._id, idx);
     if (!task) return;
     await updateTask(
       task._id,
       { progress: percent, note: note.join(" ") || null },
-      { source: "telegram", actorId: user._id, rawText: ctx.msg?.text ?? null, teamId: scope.team?._id },
+      { source: "telegram", actorId: user._id, ...said(ctx, ctx.msg?.text), teamId: scope.team?._id },
     );
     await react(ctx, "👍");
   });
@@ -597,7 +642,7 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     await updateTask(
       task._id,
       { status: "done" },
-      { source: "telegram", actorId: user._id, rawText: ctx.msg?.text ?? null, teamId: scope.team?._id },
+      { source: "telegram", actorId: user._id, ...said(ctx, ctx.msg?.text), teamId: scope.team?._id },
     );
     await ctx.reply(`✅ Done: ${ticket(task)}`);
   });
@@ -620,7 +665,7 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
         telegramChatId: String(ctx.chat.id),
         telegramMessageId: ctx.msg.message_id,
       },
-      { source: "telegram", actorId: user._id, rawText: ctx.msg.text },
+      { source: "telegram", actorId: user._id, ...said(ctx, ctx.msg.text) },
     );
     const sent = await ctx.reply(`🆕 ${ticket(task)} → ${user.name}`);
     await Task.updateOne({ _id: task._id }, { telegramBotMessageId: sent.message_id });
@@ -637,7 +682,7 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     if (text.length < 2) return ctx.reply("Usage: /eod what you did today, and what's next\ne.g. /eod Finished TT-12 login, started TT-15 payments. Tomorrow: tests.");
     await touch(user, ctx);
     await ensureMember(scope.team, user);
-    await addEodNote(user._id, text, { source: "telegram", rawText: ctx.msg?.text ?? null, teamId: await teamIdFor(scope, user._id) });
+    await addEodNote(user._id, text, { source: "telegram", ...said(ctx, ctx.msg?.text), teamId: await teamIdFor(scope, user._id) });
     await react(ctx, "✍");
   });
 
@@ -650,7 +695,7 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
       await warnNotConnected(ctx);
       return null;
     }
-    const report = await buildTeamReport(String(scope.team._id), period, dayKey(new Date(), appTimeZone()), {
+    const report = await buildTeamReport(String(scope.team._id), period, await todayForTeam(scope.team._id), {
       hideUserIds: await adminUserIds(),
     });
     if (report) await ctx.reply(formatReportText(report, { attendance: false }));
@@ -668,10 +713,11 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
   async function sendMyEod(ctx: Context, period: "day" | "week", yesterday = false): Promise<string | null> {
     const user = await findSender(ctx);
     if (!user) return NOT_LINKED;
-    let page = await buildEodPage(String(user._id), period, dayKey(new Date(Date.now() - (yesterday ? 86_400_000 : 0)), appTimeZone()));
+    const today = await todayForUser(user._id);
+    let page = await buildEodPage(String(user._id), period, yesterday ? addDays(today, -1) : today);
     // "Yesterday" on a Monday (or after a day off) means the last day they worked.
     for (let back = 2; yesterday && page && !worked(page) && back <= 7; back++) {
-      page = await buildEodPage(String(user._id), "day", dayKey(new Date(Date.now() - back * 86_400_000), appTimeZone()));
+      page = await buildEodPage(String(user._id), "day", addDays(today, -back));
     }
     if (!page) return null;
     if (yesterday && !worked(page)) return `${user.name}, I couldn't find a working day in the last week.`;
@@ -733,10 +779,10 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     // A Manager's teams, or a Team Lead's one team.
     const teams = await overseenTeams(me);
     if (!teams.length) return "You're not in any team yet.";
-    const date = dayKey(new Date(), appTimeZone());
     const hide = await adminUserIds();
     try {
       for (const t of teams) {
+        const date = await todayForTeam(t._id);
         const report = await buildTeamReport(String(t._id), period, date, { hideUserIds: hide });
         if (report) await sendTeamPack(ctx.api, ctx.from!.id, await buildTeamPack(report, date), period === "day" ? "EOD" : "EOW");
       }
@@ -899,16 +945,22 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
 
   // ---------- questions → answers from the tracker ----------
 
+  /** Say something back: under their message in a group, plainly in a private chat. */
+  const say = (ctx: Context, text: string) => ctx.reply(text, ctx.msg && ctx.chat?.type !== "private" ? { reply_parameters: { message_id: ctx.msg.message_id } } : undefined);
+
   /** Answers a question about the work from what the asker may see: the group's team, or in private their teams. */
-  async function replyAnswer(ctx: Context, user: UserDoc, team: TeamDoc | null, question: string) {
+  async function replyAnswer(ctx: Context, user: UserDoc, team: TeamDoc | null, question: string, history: Turn[], original = question) {
     await ctx.replyWithChatAction("typing").catch(() => {});
     let answer: string;
     try {
       // The help text only for questions about using the bot, to keep the request small.
       const howTo = /\b(how|help|command|use|link|password|menu|bot)\b/i.test(question) ? HELP : null;
-      const data = await askContext(user, team?._id ?? null, howTo, TIME_ZONE);
+      const data = await askContext(user, team?._id ?? null, howTo, TIME_ZONE, question);
       answer = await answerQuestion({
         question,
+        original,
+        botName: ctx.me.first_name,
+        history,
         asker: { name: user.name, role: user.position ? POSITION_LABEL[user.position] : null },
         data,
         now: new Date(),
@@ -920,8 +972,9 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     }
     console.log(`[ask] ${team ? `[${team.name}] ` : ""}${user.name}: "${question.slice(0, 80)}" → ${answer.length} chars`);
     // Telegram's limit is 4096 characters.
-    const text = answer ? (answer.length > 4000 ? `${answer.slice(0, 4000)}…` : answer) : "Sorry, I couldn't answer that just now. Try again in a minute.";
-    await ctx.reply(text, ctx.msg ? { reply_parameters: { message_id: ctx.msg.message_id } } : undefined);
+    const text = answer ? (answer.length > 4000 ? `${answer.slice(0, 4000)}…` : answer) : "Sorry, I couldn't look that up just now. Try again in a few minutes.";
+    await say(ctx, text);
+    return answer;
   }
 
   // /ask <question> → always answered.
@@ -932,8 +985,45 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     if (!scope.ok) return warnNotConnected(ctx);
     const user = await findSender(ctx);
     if (!user) return warnNotLinked(ctx);
-    await replyAnswer(ctx, user, scope.team, question);
+    await remember(ctx, question, await replyAnswer(ctx, user, scope.team, question, await recall(ctx)));
   });
+
+  // ---------- not sure → ask ----------
+
+  /** Ask the sender what they meant. Each option is a button; replying in words works too. */
+  async function askSender(
+    ctx: Context,
+    q: { text: string; question: string; options: { label: string; actions: Change[] }[]; confidence: number; teamId: Types.ObjectId | string | null },
+  ) {
+    const options = q.options.filter((o) => o.actions.length);
+    if (!options.length || !ctx.chat || !ctx.msg || !ctx.from) return false;
+    const asked = await PendingQuestion.create({
+      chatId: String(ctx.chat.id),
+      telegramId: String(ctx.from.id),
+      sourceMessageId: ctx.msg.message_id,
+      text: q.text.slice(0, 2000),
+      question: q.question,
+      confidence: q.confidence,
+      team: q.teamId,
+      options,
+    });
+    const kb = new InlineKeyboard();
+    options.forEach((o, i) => kb.text(o.label, `q:${asked._id}:${i}`).row());
+    kb.text("✖️ No, ignore it", `q:${asked._id}:no`);
+    const sent = await ctx.reply(`🤔 ${q.question}`, { reply_parameters: { message_id: ctx.msg.message_id }, reply_markup: kb });
+    await PendingQuestion.updateOne({ _id: asked._id }, { botMessageId: sent.message_id });
+    return true;
+  }
+
+  /** The bot's open question this message answers: one it replies to or, in a private chat, one from the last 10 minutes. */
+  async function questionAnsweredBy(ctx: Context): Promise<IPendingQuestion | null> {
+    if (!ctx.chat || !ctx.from || !ctx.msg) return null;
+    const mine = { chatId: String(ctx.chat.id), telegramId: String(ctx.from.id) };
+    const reply = ctx.msg.reply_to_message;
+    if (reply) return PendingQuestion.findOne({ ...mine, botMessageId: reply.message_id }).lean();
+    if (ctx.chat.type !== "private") return null;
+    return PendingQuestion.findOne({ ...mine, createdAt: { $gte: new Date(Date.now() - 10 * 60_000) } }).sort({ createdAt: -1 }).lean();
+  }
 
   // ---------- free text → AI ----------
 
@@ -958,6 +1048,18 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     if (!user) return warnNotLinked(ctx);
     await touch(user, ctx);
     await ensureMember(team, user);
+
+    const reply = ctx.msg.reply_to_message;
+    // Talking to the bot: a private chat, an @mention, or a reply to one of its messages.
+    const direct =
+      ctx.chat.type === "private" ||
+      (!!ctx.me.username && text.toLowerCase().includes(`@${ctx.me.username.toLowerCase()}`)) ||
+      reply?.from?.id === ctx.me.id;
+    if (!direct && isChatter(text)) return;
+    if (direct) await ctx.replyWithChatAction("typing").catch(() => {});
+    const history = await recall(ctx);
+    // People don't tag the bot again for every line of a conversation.
+    const justTalked = !direct && history.some((t) => t.role === "assistant" && Date.now() - t.at.getTime() < TALKING_MS);
 
     // In a team's group, the AI only assigns work within that team.
     const memberIds = team
@@ -984,12 +1086,6 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
         .lean(),
     ]);
 
-    const reply = ctx.msg.reply_to_message;
-    // Talking to the bot: a private chat, an @mention, or a reply to one of its messages.
-    const addressed =
-      ctx.chat.type === "private" ||
-      (!!ctx.me.username && text.toLowerCase().includes(`@${ctx.me.username.toLowerCase()}`)) ||
-      reply?.from?.id === ctx.me.id;
     let replyTask = null;
     if (reply) {
       replyTask = await Task.findOne({
@@ -1001,7 +1097,10 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     const taskPool = [...ownTasks, ...assignedByMe];
     for (const t of recentlyDone) if (!taskPool.some((p) => String(p._id) === String(t._id))) taskPool.push(t);
     // Tickets named by key here or in the replied-to message ("delete these" under the bot's 🆕 list), even if not theirs.
-    const named = [...`${text}\n${reply && "text" in reply ? (reply.text ?? "") : ""}`.matchAll(/\bTT-(\d+)\b/gi)].map((m) => Number(m[1]));
+    // And in the last things said, for "make it 90".
+    const quoted = reply && "text" in reply ? (reply.text ?? "") : "";
+    const lately = history.slice(-4).map((t) => t.text).join("\n");
+    const named = [...`${text}\n${quoted}\n${lately}`.matchAll(/\bTT-(\d+)\b/gi)].map((m) => Number(m[1]));
     // Not theirs: changing these needs the website's edit rule (checked when applying).
     const foreign = new Set<string>();
     if (named.length) {
@@ -1012,23 +1111,45 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
       }
     }
     if (replyTask && !taskPool.some((t) => String(t._id) === String(replyTask._id))) taskPool.push(replyTask);
+    // Other people's tickets in the same teams that the message may be about, so it isn't taken for new work.
+    const words = wordsOf(`${text}\n${quoted}`);
+    if (words.length) {
+      const teamIds = await visibleTeamIds(user, team?._id ?? null);
+      const near = await Task.find({ status: { $ne: "done" }, _id: { $nin: taskPool.map((t) => t._id) }, team: teamIds ? { $in: teamIds } : { $ne: null } })
+        .sort({ updatedAt: -1 })
+        .limit(300)
+        .lean();
+      for (const t of near.filter((t) => overlap(t.title, words) > 0).sort((a, b) => overlap(b.title, words) - overlap(a.title, words)).slice(0, 8)) {
+        taskPool.push(t);
+        foreign.add(String(t._id));
+      }
+    }
+    // The likeliest first: only 30 go to the AI.
+    const likely = (t: (typeof taskPool)[number]) => (named.includes(t.number ?? -1) || String(t._id) === String(replyTask?._id) ? 100 : 0) + overlap(t.title, words);
+    taskPool.sort((a, b) => likely(b) - likely(a));
     const nameById = new Map(members.map((m) => [String(m._id), m.name]));
 
     const taskRefs = taskPool.slice(0, 30).map((t, i) => ({ ref: `T${i + 1}`, task: t }));
     const memberRefs = members.map((m, i) => ({ ref: `M${i + 1}`, member: m }));
 
+    const asked = await questionAnsweredBy(ctx);
+
     let result;
     try {
       result = await interpretMessage({
         text,
-        sender: { name: user.name, presence: user.presence, presenceNote: user.presenceNote },
+        botName: ctx.me.first_name,
+        history,
+        sender: { name: user.name, ref: memberRefs.find((m) => String(m.member._id) === String(user._id))?.ref ?? null, presence: user.presence, presenceNote: user.presenceNote },
         tasks: taskRefs.map(({ ref, task }) => ({
           ref,
           key: ticketKey(task.number),
           title: task.title,
           status: task.status,
           progress: task.progress,
-          assignee: task.assignee ? (nameById.get(String(task.assignee)) ?? null) : null,
+          assignee: task.assignee ? (nameById.get(String(task.assignee)) ?? "someone else") : null,
+          dueDate: task.dueDate ? task.dueDate.toISOString().slice(0, 10) : null,
+          priority: task.priority,
         })),
         members: memberRefs.map(({ ref, member }) => ({
           ref,
@@ -1038,148 +1159,126 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
         })),
         replyToTaskRef: replyTask ? taskRefs.find((r) => String(r.task._id) === String(replyTask._id))?.ref : null,
         replyToText: reply && "text" in reply ? (reply.text ?? null) : null,
-        addressedToBot: addressed,
+        addressedToBot: direct,
+        justTalked,
+        followUp: asked ? { original: asked.text, question: asked.question } : null,
         now: new Date(),
         timeZone: TIME_ZONE,
       });
     } catch (err) {
-      console.error("[ai] interpret failed:", err);
-      if (!tagged && looksLikeInstruction(text)) await react(ctx, "🤔");
+      console.error("[ai] interpret failed:", (err as Error).message);
+      if (direct) await say(ctx, "Sorry, I can't process that right now, so nothing was changed. Try me again in a few minutes. Commands like /tasks, /progress and /done still work.");
+      else if (!tagged && (looksLikeInstruction(text) || (justTalked && text.includes("?")))) await react(ctx, "🤔");
       return;
     }
 
     console.log(
-      `[ai] ${team ? `[${team.name}] ` : ""}${user.name}: "${text.slice(0, 80)}" → ${JSON.stringify(result.actions)} (conf ${result.confidence}) ${result.reason}`,
+      `[ai] ${team ? `[${team.name}] ` : ""}${user.name}: "${text.slice(0, 80)}" → ${JSON.stringify(result.actions)}${result.clarify ? ` ask ${JSON.stringify(result.clarify)}` : ""} (conf ${result.confidence}) ${result.reason}`,
     );
-    // Questions are answered last, so an update in the same message is already in the answer.
+    const refs: Refs = { tasks: taskRefs, members: memberRefs, foreign };
+    const changes = toChanges(result.actions, refs);
     const questions = result.actions.flatMap((a) => (a.type === "ask" ? [a.question] : []));
-    const answer = () =>
-      questions.length && (addressed || result.confidence >= MIN_CONFIDENCE) ? replyAnswer(ctx, user, team, questions.join("\n")) : undefined;
-    if (team && result.actions.some((a) => a.type === "meeting_call")) await postMeetingLink(ctx, team, tagged ? [] : mentions);
-    const changes = result.actions.filter((a) => a.type !== "ask" && a.type !== "meeting_call");
-    const handled = tagged || questions.length > 0 || result.actions.some((a) => a.type === "meeting_call");
-    if (!changes.length) {
-      if (!handled && looksLikeInstruction(text)) await react(ctx, "🤔");
-      return answer();
-    }
-    if (result.confidence < MIN_CONFIDENCE) {
-      await react(ctx, "🤔");
-      return answer();
-    }
-
+    // Untagged in a group, but the AI heard it was for the bot: answer. A change there still only gets its 👍.
+    const addressed = direct || (result.toBot && !changes.length);
+    const calling = result.actions.some((a) => a.type === "meeting_call");
+    /** They asked for a change the AI got wrong: a ticket or a format that doesn't exist. Its reply can't be trusted then. */
+    const lost = result.dropped > 0 || result.actions.filter((a) => a.type !== "ask" && a.type !== "meeting_call").length > changes.length;
     const teamId = await teamIdFor(scope, user._id);
-    const actx: ActivityContext = {
-      source: "telegram",
-      actorId: user._id,
-      rawText: text,
-      aiConfidence: result.confidence,
-      teamId,
-    };
-    const replies: string[] = [];
-    const skipped: string[] = [];
-    const toDelete: (typeof taskPool)[number][] = [];
-    let applied = 0;
 
-    for (const action of changes) {
-      try {
-        if (action.type === "set_status") {
-          if (await setPresence(user._id, action.status, action.note ?? null, actx)) applied++;
-        } else if (action.type === "eod_note") {
-          if (await addEodNote(user._id, action.text, actx)) {
-            applied++;
-            await react(ctx, "✍");
-          }
-        } else if (action.type === "delete_task") {
-          const target = taskRefs.find((r) => r.ref === action.task)?.task;
-          if (target && !toDelete.includes(target)) toDelete.push(target);
-        } else if (action.type === "update_task") {
-          const target = taskRefs.find((r) => r.ref === action.task)?.task;
-          if (!target) continue;
-          if (foreign.has(String(target._id)) && !(await mayEdit(user, target))) {
-            replies.push(`🚫 Only the assignee, the creator, the team's Team Lead or a Manager can change ${ticket(target)}`);
-            continue;
-          }
-          const adding = (action.addPeople ?? [])
-            .map((ref) => memberRefs.find((r) => r.ref === ref)?.member)
-            .filter((m): m is NonNullable<typeof m> => Boolean(m))
-            .filter((m) => String(m._id) !== String(target.assignee) && !(target.collaborators ?? []).some((c) => String(c) === String(m._id)));
-          const res = await updateTask(
-            target._id,
-            {
-              progress: action.progress ?? null,
-              status: action.status ?? null,
-              note: action.note ?? null,
-              ...(adding.length ? { collaboratorIds: [...(target.collaborators ?? []), ...adding.map((m) => m._id)] } : {}),
-            },
-            actx,
-          );
-          if (adding.length && res) replies.push(`👥 ${ticket(res.task)} — added ${adding.map((m) => m.name).join(", ")}`);
-          if (res?.changed) {
-            applied++;
-            if (res.task.status === "done" && target.status !== "done") replies.push(`✅ Done: ${ticket(res.task)}`);
-            else if (res.task.status === "blocked" && target.status !== "blocked")
-              replies.push(`⛔ Blocked: ${ticket(res.task)}${action.note ? ` — ${action.note}` : ""}`);
-          }
-        } else if (action.type === "create_task") {
-          const assignee = action.assignee ? memberRefs.find((r) => r.ref === action.assignee)?.member : null;
-          const assigneeId = assignee?._id ?? user._id;
-          const duplicate = await Task.findOne({
-            assignee: assigneeId,
-            status: { $ne: "done" },
-            title: { $regex: `^${escapeRegex(action.title.trim())}$`, $options: "i" },
-          })
-            .select("number title")
-            .lean();
-          if (duplicate) {
-            skipped.push(ticket(duplicate));
-            continue;
-          }
-          const task = await createTask(
-            {
-              title: action.title,
-              description: action.description,
-              assigneeId,
-              createdById: user._id,
-              teamId,
-              collaboratorIds: (action.collaborators ?? [])
-                .map((ref) => memberRefs.find((r) => r.ref === ref)?.member._id)
-                .filter((id): id is NonNullable<typeof id> => Boolean(id)),
-              dueDate: action.dueDate ? new Date(action.dueDate) : null,
-              progress: action.progress ?? 0,
-              status: action.status ?? null,
-              priority: action.priority ?? null,
-              telegramChatId: String(ctx.chat.id),
-              telegramMessageId: ctx.msg.message_id,
-            },
-            actx,
-          );
-          applied++;
-          const due = formatDue(task.dueDate);
-          const helpers = (action.collaborators ?? [])
-            .map((ref) => memberRefs.find((r) => r.ref === ref)?.member.name)
-            .filter((n) => n && n !== (assignee?.name ?? user.name));
-          const who = (assignee ? assignee.name : user.name) + (helpers.length ? ` + ${helpers.join(", ")}` : "");
-          const sent = await ctx.reply(
-            `🆕 ${ticket(task)} → ${who}${due ? ` (due ${due})` : ""}${PRIORITY_MARK[task.priority] ?? ""}`,
-            { reply_parameters: { message_id: ctx.msg.message_id } },
-          );
-          await Task.updateOne({ _id: task._id }, { telegramBotMessageId: sent.message_id });
+    /** Everything the bot says or does about this message, for its memory. */
+    const memory: string[] = [];
+    const tell = async (t: string) => {
+      memory.push(t);
+      await say(ctx, t);
+    };
+    const ask = async (question: string, options: { label: string; actions: Change[] }[]) => {
+      const sent = await askSender(ctx, { text: asked ? `${asked.text}\n${text}` : text, question, options, confidence: result.confidence, teamId });
+      if (sent) memory.push(`${question} (${options.map((o) => o.label).join(" / ")})`);
+      return sent;
+    };
+    /** What the AI itself wasn't sure about. */
+    const clarify = async () =>
+      result.clarify ? ask(result.clarify.question, result.clarify.options.map((o) => ({ label: o.label, actions: toChanges(o.actions, refs) }))) : false;
+
+    if (team && calling) {
+      await postMeetingLink(ctx, team, tagged ? [] : mentions);
+      memory.push("Posted the meeting link.");
+    }
+    // They answered in words: the buttons under that question would now do it a second time.
+    if (asked && (changes.length || result.clarify)) {
+      await PendingQuestion.deleteOne({ _id: asked._id });
+      if (asked.botMessageId) await ctx.api.editMessageReplyMarkup(ctx.chat.id, asked.botMessageId).catch(() => {});
+    }
+
+    let spoke = tagged || calling || questions.length > 0;
+    const twins = lookalikes(changes, text, taskPool.filter((t) => !foreign.has(String(t._id)) && t.status !== "done"), Boolean(replyTask));
+    if (twins.length) {
+      // "The page is done" with two page tickets: the AI sometimes just picks one, so this is checked here.
+      const change = changes[0];
+      spoke = (await ask("Which ticket do you mean?", twins.map((t) => ({ label: ticket(t).slice(0, 40), actions: [{ ...change, taskId: String(t._id) } as Change] })))) || spoke;
+    } else if (changes.length && result.confidence < MIN_CONFIDENCE) {
+      // A guess: check with them before changing anything. A wild guess isn't worth a question.
+      const worthAsking = addressed || result.confidence >= 0.3 || looksLikeInstruction(text);
+      const lines = describeChanges(changes, refs).map((l) => `• ${l}`);
+      if (worthAsking) spoke = (await ask(`Did I get this right?\n${lines.join("\n")}`, [{ label: "✅ Yes, do it", actions: changes }])) || spoke;
+      if (!memory.length) await react(ctx, "🤔");
+    } else {
+      const { applied, replies, done, created, problems, toDelete } = await applyChanges(
+        ctx,
+        user,
+        changes,
+        { source: "telegram", actorId: user._id, ...said(ctx, text), aiConfidence: result.confidence, teamId },
+        { chatId: String(ctx.chat.id), messageId: ctx.msg.message_id },
+      );
+      memory.push(...created);
+      if (lost && addressed) problems.push("I couldn't tell which ticket or person you meant for part of that. Can you name it?");
+      if (applied || problems.length || toDelete.length) spoke = true;
+
+      if (addressed) {
+        // Its own words first, then what really happened. If something didn't, the facts speak alone.
+        let words = problems.length || result.clarify || questions.length ? null : result.reply;
+        // Nothing was changed (a delete still waits for its confirmation), so it can't say so. Asked about earlier changes, it can.
+        if (words && !applied && CLAIMS_A_CHANGE.test(words) && !(text.includes("?") && history.some((t) => /✅|🆕/.test(t.text)))) words = null;
+        if (toDelete.length) words = null;
+        if (words && done.length && words.length < 160 && REPEATS_THE_CHANGE.test(words)) words = null;
+        // A new ticket's own message is answer enough.
+        if (created.length && !done.length) words = null;
+        const lines = [...(words ? [words] : []), ...done, ...problems];
+        if (lines.length) {
+          await tell(lines.join("\n"));
+          spoke = true;
         }
-      } catch (err) {
-        console.error("[bot] failed to apply action", action, err);
+      } else {
+        // Overheard in a group: a reaction, and words only when people need to know. ✍ for an EOD note on its own.
+        if (applied) await react(ctx, changes.every((c) => c.type === "eod_note") ? "✍" : "👍");
+        const lines = [...replies, ...problems];
+        if (lines.length) await say(ctx, lines.join("\n"));
+        memory.push(...done, ...problems);
+      }
+      if (toDelete.length) {
+        await askToDelete(ctx, user, toDelete);
+        memory.push(`(Asked them to confirm deleting ${toDelete.map((t) => ticket(t)).join(", ")}; not deleted yet.)`);
+      }
+      spoke = (await clarify()) || spoke;
+
+      if (!spoke && (addressed || looksLikeInstruction(text))) {
+        // Said to the bot itself: offer the likely thing. In a group a 🤔 is enough, it may well be between people.
+        const title = text.split("\n")[0].replace(/@\w+/g, "").replace(/\s+/g, " ").trim().slice(0, 120);
+        const offer = addressed && looksLikeInstruction(text) && !/\bTT-\d+\b/i.test(text) && title.length >= 3;
+        const create: Change = { type: "create_task", title, description: null, assigneeId: null, helperIds: [], dueDate: null, progress: 0, status: null, priority: null };
+        if (offer) await ask(`I'm not sure what to do with this. Should I create a new ticket “${title}”?`, [{ label: "🆕 Create the ticket", actions: [create] }]);
+        else if (addressed) await tell("I didn't quite get that. Tell me the ticket and what changed, or ask me anything about the work.");
+        else await react(ctx, "🤔");
       }
     }
 
-    // EOD notes already got ✍ — only add 👍 when something else changed too.
-    if (applied && !changes.every((a) => a.type === "eod_note")) await react(ctx, "👍");
-    if (skipped.length) replies.push(`ℹ️ Already open: ${skipped.join("; ")}`);
-    if (toDelete.length) await askToDelete(ctx, user, toDelete);
-    // Meant for the tracker, but nothing changed and there's nothing to say.
-    if (!applied && !replies.length && !toDelete.length && !handled && looksLikeInstruction(text)) await react(ctx, "🤔");
-    if (replies.length) {
-      await ctx.reply(replies.join("\n"), { reply_parameters: { message_id: ctx.msg.message_id } });
+    // Questions are answered last, so an update in the same message is already in the answer.
+    if (questions.length && (addressed || result.confidence >= MIN_CONFIDENCE)) {
+      const answer = await replyAnswer(ctx, user, team, questions.join("\n"), history, text);
+      if (answer) memory.push(answer);
     }
-    await answer();
+    // In a group, only what involved the bot is worth remembering.
+    if (addressed || memory.length) await remember(ctx, text, memory.join("\n") || null);
   });
 
   bot.catch((err) => console.error("[bot] error:", err.error));

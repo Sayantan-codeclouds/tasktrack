@@ -1,7 +1,6 @@
 import "server-only";
 import { cookies } from "next/headers";
 import { SignJWT, jwtVerify } from "jose";
-import bcrypt from "bcryptjs";
 import { connectDB } from "./db";
 import { User } from "./models/User";
 
@@ -15,9 +14,6 @@ function secret() {
   if (!s || s.length < 16) throw new Error("JWT_SECRET must be set (16+ characters)");
   return new TextEncoder().encode(s);
 }
-
-export const hashPassword = (password: string) => bcrypt.hash(password, 10);
-export const verifyPassword = (password: string, hash: string) => bcrypt.compare(password, hash);
 
 /**
  * Sign in as `user`. With `impersonatedBy`, it's the admin viewing as that person ("imp" in the cookie):

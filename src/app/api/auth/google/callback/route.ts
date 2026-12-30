@@ -4,7 +4,7 @@ import { connectDB } from "@/lib/db";
 import { User } from "@/lib/models/User";
 import { isBlocked } from "@/lib/models/BlockedIdentity";
 import { startSession } from "@/lib/auth";
-import { OAUTH_COOKIE, finishGoogleLogin, googleEnabled } from "@/lib/google";
+import { OAUTH_COOKIE, finishGoogleLogin, googleEnabled, siteUrl } from "@/lib/google";
 import { logActivity } from "@/lib/services";
 import { isAdminEmail, roleForNewUser } from "@/lib/admin";
 
@@ -12,7 +12,7 @@ import { isAdminEmail, roleForNewUser } from "@/lib/admin";
 export async function GET(req: Request) {
   const url = new URL(req.url);
   const fail = (code: string) => {
-    const res = NextResponse.redirect(new URL(`/login?error=${code}`, req.url));
+    const res = NextResponse.redirect(siteUrl(`/login?error=${code}`, req.url));
     res.cookies.delete({ name: OAUTH_COOKIE, path: "/api/auth/google" });
     return res;
   };
@@ -43,12 +43,21 @@ export async function GET(req: Request) {
   if (await isBlocked({ email, googleId: profile.sub })) return fail("blocked");
   let user = await User.findOne({ googleId: profile.sub });
   let isNew = false;
+  let secured = false;
 
   if (!user) {
     // Same verified email as an existing account → link Google to it.
     user = await User.findOne({ email });
     if (user) {
       user.googleId = profile.sub;
+      if (!user.emailVerifiedAt) {
+        // Nobody ever checked that whoever set this account's password owns the address. Google just proved this
+        // person does, so every other way in goes: the password, linked Telegram (it can reset the password), sessions.
+        secured = Boolean(user.passwordHash);
+        user.set({ passwordHash: null, telegramId: null, telegramUsername: null, linkCode: null, linkCodeExpires: null, resetTokenHash: null, resetTokenExpires: null });
+        user.sessionVersion = (user.sessionVersion ?? 0) + 1;
+        user.emailVerifiedAt = new Date();
+      }
       await user.save();
     } else {
       const count = await User.estimatedDocumentCount();
@@ -58,6 +67,7 @@ export async function GET(req: Request) {
         email,
         passwordHash: null,
         googleId: profile.sub,
+        emailVerifiedAt: new Date(),
         role: roleForNewUser(email, count),
       });
       isNew = true;
@@ -75,7 +85,7 @@ export async function GET(req: Request) {
   );
 
   // Not on Telegram yet → Profile, which walks them through linking it.
-  const res = NextResponse.redirect(new URL(user.telegramId ? "/tracker" : "/profile?connect=telegram", req.url));
+  const res = NextResponse.redirect(siteUrl(user.telegramId ? "/tracker" : `/profile?connect=telegram${secured ? "&secured=1" : ""}`, req.url));
   res.cookies.delete({ name: OAUTH_COOKIE, path: "/api/auth/google" });
   return res;
 }

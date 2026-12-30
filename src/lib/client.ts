@@ -82,6 +82,7 @@ export function writePref(key: string, value: string) {
 }
 
 export interface TrackerData {
+  version: string;
   me: { _id: string; role: "admin" | "member"; position: Position | null; teamIds: string[] };
   members: Member[];
   teams: TeamSummary[];
@@ -114,7 +115,8 @@ export async function api<T>(url: string, init?: RequestInit & { json?: unknown 
     cache: "no-store",
   });
   const data = await res.json().catch(() => ({}));
-  if (res.status === 401 && typeof window !== "undefined") window.location.href = "/login";
+  // A wrong password is a 401 too: stay on the form and show the message.
+  if (res.status === 401 && !url.startsWith("/api/auth/") && typeof window !== "undefined") window.location.href = "/login";
   if (!res.ok) throw new ApiError(data.error ?? `Request failed (${res.status})`, res.status);
   return data as T;
 }
@@ -123,22 +125,37 @@ export async function api<T>(url: string, init?: RequestInit & { json?: unknown 
 export const REFRESH_EVENT = "tt:refresh";
 export const emitRefresh = () => window.dispatchEvent(new Event(REFRESH_EVENT));
 
-/** Fetches `url` now, every `intervalMs`, and whenever REFRESH_EVENT fires. Pauses in background tabs. */
-export function usePolling<T>(url: string | null, intervalMs: number) {
+/** Even with nothing new, fetch everything this often: "5m ago" labels move on, and nothing can stay missed. */
+const FULL_EVERY_MS = 60_000;
+
+/**
+ * Fetches `url` now, every `intervalMs`, and whenever REFRESH_EVENT fires. Pauses in background tabs.
+ * With `versioned`, polls send ?v=<the version we have> and the server answers { unchanged: true } if that's current.
+ */
+export function usePolling<T>(url: string | null, intervalMs: number, { versioned = false } = {}) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<string | null>(null);
   const urlRef = useRef(url);
   urlRef.current = url;
 
+  const have = useRef<{ url: string; version: string; at: number } | null>(null);
+
   const load = useCallback(async () => {
-    if (!urlRef.current) return;
+    const target = urlRef.current;
+    if (!target) return;
     try {
-      setData(await api<T>(urlRef.current));
+      const h = have.current;
+      const v = versioned && h?.url === target && Date.now() - h.at < FULL_EVERY_MS ? h.version : null;
+      const next = await api<T & { version?: string; unchanged?: boolean }>(v ? `${target}${target.includes("?") ? "&" : "?"}v=${v}` : target);
+      if (!next.unchanged) {
+        if (next.version) have.current = { url: target, version: next.version, at: Date.now() };
+        setData(next);
+      }
       setError(null);
     } catch (e) {
       setError((e as Error).message);
     }
-  }, []);
+  }, [versioned]);
 
   useEffect(() => {
     load();

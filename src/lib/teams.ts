@@ -5,6 +5,7 @@ import { Task } from "./models/Task";
 import { User } from "./models/User";
 import { logActivity, type ActivityContext } from "./services";
 import { TEAM_COLORS } from "./constants";
+import { appTimeZone, dayOffset, workDayKey } from "./time";
 
 type Id = Types.ObjectId | string;
 
@@ -23,6 +24,23 @@ export async function teamIdsForUser(userId: Id): Promise<string[]> {
   await connectDB();
   const ids = await Team.find({ $or: [{ "members.user": userId }, { lead: userId }, { manager: userId }] }).distinct("_id");
   return ids.map(String);
+}
+
+/** Today for a team: during a night shift, still the day the shift started. */
+export async function todayForTeam(teamId: Id, at = new Date()) {
+  await connectDB();
+  const t = await Team.findById(teamId).select("shiftStart shiftEnd").lean();
+  return workDayKey(at, appTimeZone(), dayOffset(t?.shiftStart, t?.shiftEnd));
+}
+
+/** Today for a person, by their team's shift (the same team their own EOD uses). */
+export async function todayForUser(userId: Id, at = new Date()) {
+  await connectDB();
+  const t = await Team.findOne({ $or: [{ "members.user": userId }, { lead: userId }, { manager: userId }], shiftStart: { $nin: [null, ""] }, shiftEnd: { $nin: [null, ""] } })
+    .select("shiftStart shiftEnd")
+    .sort({ name: 1 })
+    .lean();
+  return workDayKey(at, appTimeZone(), dayOffset(t?.shiftStart, t?.shiftEnd));
 }
 
 export async function createTeam(

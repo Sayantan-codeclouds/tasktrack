@@ -12,7 +12,7 @@ After signing in there are these pages:
 |---|---|
 | **Reports** (`/reports`), Team Leads (their teams), Managers and admin | **EOD** (one day) and **EOW** (Mon–Sun) report per team, with the team's shift, lead and manager. Three tabs: **Overview** (totals, people, EOD notes, who hasn't posted one) · **Tickets day by day** (each ticket's progress at the end of every day, highlighted on days it changed, with the faces of whoever worked on it) · **People day by day** (per person, per day: first online, ⏰ late vs. shift, online/break time, and everything they did, in time order). **Download** as CSV, text or PDF, any date or week · **Post to group** |
 | **Team** (`/team`) | **Teams tab:** create teams, connect each one's Telegram group, see members by role (Team Lead, Developers, Designers) and who's waiting to link · **People & roles tab:** everyone grouped by role (Management, Team Leads, Developers, Designers, No role yet) with live status, Telegram link, and open/completed tickets · Role dropdown on each card for people allowed to assign roles · Emails visible to Managers and above |
-| **Activity** (`/activity`) | The full activity log: every status change, task update, link and login, grouped by day with exact times · Filter by date range (today / 7 days / 30 days / all / custom), person, activity type and source · Search the text, including the original Telegram messages · Live updates · **Export CSV** of whatever is filtered |
+| **Activity** (`/activity`) | The full activity log: every status change, task update, link and login, grouped by day with exact times · Filter by date range (today / 7 days / 30 days / all / custom), person, activity type and source · Search the text, including the original Telegram messages (what someone wrote to the bot privately is shown only to them) · Live updates · **Export CSV** of whatever is filtered |
 | **Tracker** (`/tracker`) | **Ticket board** (To do → In progress → Blocked → Done). Every task is a ticket with a key (`TT-12`), a priority (Low / Medium / High / Urgent), an assignee, a due date and progress. **Drag a ticket to another column** to change its status; it's logged like any other update. Team strip with live status · Stats · Search, priority filter, "My tickets" · Slide-out live activity drawer |
 | **Profile** (`/profile`) | Your details and task stats · Link or unlink Telegram · Change name and password · Your own activity log |
 
@@ -35,7 +35,9 @@ Click a team member to filter tasks to that person. Click a task to edit it and 
 
 ### Roles and permissions
 
-The first account registered becomes **admin** (the account owner). Everyone else starts with no role until a manager assigns one on the **Team** page.
+The emails in `ADMIN_EMAILS` are **admin**. If that's empty, the first account registered is.
+
+Everyone else picks their role when they sign up, including Team Lead, Manager and Senior Manager, and it **applies straight away with no approval**. Anyone who can reach the sign-up page can therefore give themselves a Manager's access, so set `ALLOW_REGISTRATION=false` once your team has joined. People who join with Google start with no role until a Manager or admin gives them one on the **Team** page. Managers can change the role of anyone ranked below them there.
 
 | Role | Tickets | Assigning roles |
 |---|---|---|
@@ -56,7 +58,12 @@ Telegram group ──► bot (npm run bot) ──► Groq: "what does this messa
 ```
 
 - [`bot/index.ts`](bot/index.ts) reads every message from linked users. Context goes to the AI with each message: the sender's current status, their open tasks, tasks they've assigned to others, the team list, and the task being replied to.
-- [`bot/ai.ts`](bot/ai.ts) asks Groq for strict JSON with these actions: `set_status`, `update_task`, `create_task`, `eod_note` and `ask`, plus a confidence score. Actions below `AI_MIN_CONFIDENCE` are skipped, and the bot reacts 🤔.
+- [`bot/ai.ts`](bot/ai.ts) asks Groq for strict JSON: the actions (`set_status`, `update_task`, `create_task`, `delete_task`, `eod_note`, `ask`, `meeting_call`), what to say back, and a confidence score.
+- **One assistant.** Reading messages and answering questions are separate requests, but they share one persona and one memory, so people talk to a single assistant. In a private chat, or when it's @mentioned or replied to, it talks back in the sender's language. In a group it also answers an untagged message that is clearly for it ("are you able to delete tickets?", or the next line of a conversation it's in); otherwise it stays quiet and only reacts.
+- **It remembers the conversation**, so "make it 90", "push it to Friday", "who's on it?" and "undo that" work. Memory is per person and per chat ([`bot/memory.ts`](bot/memory.ts)): private messages never come up in a group, nothing is shown on the website, and it's deleted after a day.
+- **It only reports what really happened.** The ✅ lines under its replies come from the database (old → new), not from the AI.
+- **When a model is over its limit or fails, the next one answers** ([`bot/llm.ts`](bot/llm.ts)). Groq's free plan can allow as little as 100 requests a day per model, and most group messages use one, so a busy team needs a paid Groq plan. Simple chatter ("ok", "haha", 👍) never uses a request.
+- **When it isn't sure, the bot asks.** "The checkout page is slow" might be a new ticket or an existing one, so the bot asks and offers buttons such as **New ticket**, **Update TT-9** and **No, ignore it**. The sender can tap one or reply in words; nobody else can answer for them. If the AI understood a message but its confidence is below `AI_MIN_CONFIDENCE`, the bot shows what it's about to do and waits for a yes. Unanswered questions expire after a day. [`bot/changes.ts`](bot/changes.ts) applies the changes, whether they come from the message or from a button.
 - **Team meeting link:** the Team Lead (or Manager) sets the team's permanent meeting link on the Team page. Everyone in the team gets a 📹 Meeting button at the top of the tracker and `/meet` in Telegram. When someone calls the team in ("@all please join our team call", "standup now", "everyone on the call in 5"), the bot replies with the link and a Join button, once every few minutes at most.
 - **Group tags:** `@all` (or `@everyone`, `@team`), `@developers` / `@devs`, `@designers`, `@leads` and `@managers` in the team's group make the bot tag each of those people (by their tracker role), so they get a notification. People without a Telegram username get a tappable name that notifies them the same way. The sender isn't tagged.
 - **Questions:** "What's the progress on Auxre?", "Who's working on the PrivateLabelNutra website?", "What's blocked?" — the bot answers from the tracker ([`bot/ask.ts`](bot/ask.ts) gathers the tickets, people and the last 2 days of updates). In a group it answers about that team, and not questions asked of a teammate. In a private chat it answers about your teams (a Manager's or Team Lead's: the ones they oversee). `/ask <question>`, an @mention or a reply to the bot always gets an answer.
@@ -65,6 +72,7 @@ Telegram group ──► bot (npm run bot) ──► Groq: "what does this messa
 - **Absent:** anyone not online `ABSENT_AFTER_MINUTES` (default 120) after their team's shift starts is absent that day. Their Team Lead and Manager get a private message, and reports show it.
 - **Team Leads and Managers get their teams' EODs:** at each team's EOD time (and the EOW on Fridays), its Team Lead and Manager (Telegram linked) get a private message with the team summary, the team PDF and each person's own EOD PDF. A Manager covers every team they manage (all of them if they have none), a Team Lead their one team, and Senior Managers every team. They can ask for them any time with `/teameod` (or `/teameod week`). Their own EOD / EOW is their teams' work: every ticket, its state, and who's on it or finished it.
 - **One row per subject:** tickets with the same title, such as a designer's and a developer's "Login page", are one row in team reports, showing each person's progress.
+- **Night shifts:** a shift that crosses midnight, such as 22:00–06:00, counts as the day it starts on. Its EOD goes out when the shift ends the next morning, with the whole night in one report.
 - **Forgot to go offline:** nobody is marked offline for being quiet. Anyone still online the next day is signed off, and their day ends at the shift end.
 
 ## Setup
@@ -95,14 +103,31 @@ cp .env.example .env.local   # then fill in the values
 | `MONGODB_URI` | e.g. `mongodb://127.0.0.1:27017/tasktrack` or your Atlas URI |
 | `JWT_SECRET` | Long random string (`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`) |
 | `ALLOW_REGISTRATION` | `false` closes sign-ups after the first account |
+| `ADMIN_EMAILS` | Comma-separated emails that are always admin, and the only ones that can be |
+| `BREVO_API_KEY` · `MAIL_FROM` | Optional. Turns on email verification: see [below](#optional-email-verification) |
 | `TELEGRAM_BOT_TOKEN` | From @BotFather |
 | `TELEGRAM_BOT_USERNAME` | Without `@`; shown as a link on the Profile page |
-| `GROQ_API_KEY` / `GROQ_MODEL` | Default model: `openai/gpt-oss-120b`. See which models your key can use at <https://console.groq.com/docs/models> |
-| `GROQ_ANSWER_MODEL` | Answers questions asked in Telegram. Default `openai/gpt-oss-20b`: a different model from `GROQ_MODEL`, because each model has its own rate limit, so questions never slow down updates |
+| `GROQ_API_KEY` / `GROQ_MODEL` | Reads every message. Default model: `qwen/qwen3.8-27b`. See which models your key can use at <https://console.groq.com/docs/models> |
+| `GROQ_ANSWER_MODEL` | Answers questions asked in Telegram. Default `openai/gpt-oss-120b`: a different model from `GROQ_MODEL`, because each model has its own rate limit, so questions never slow down updates |
+| `GROQ_FALLBACK_MODEL` | Steps in when either of the others is over its limit or fails. Default `openai/gpt-oss-20b` |
 | `AI_MIN_CONFIDENCE` | Default `0.6` |
 | `ABSENT_AFTER_MINUTES` | Default `120`; `0` disables the absence check |
 | `APP_TIMEZONE` | Lets the AI resolve "tomorrow" or "Friday", and sets where a day starts and ends for reports, e.g. `Asia/Kolkata` |
 | `REPORT_EOD_TIME` · `REPORT_WORK_DAYS` · `REPORT_EOW_DAY` | When the bot posts EOD and EOW into each team's group. Defaults: 19:00, Mon–Fri, Friday. Each post comes with the full report as a downloadable .csv. `REPORT_EOD_REMINDER_MINUTES` (default 30, 0 = off) reminds people who haven't done their EOD that long before it goes out. Managers can switch posting off per team on the Team page. |
+
+### Optional: Email verification
+
+New accounts can be asked for a code sent to their email, so nobody can sign up with someone else's address.
+
+1. Create a free account at [Brevo](https://www.brevo.com) and verify the address the emails should come from (**Senders**).
+2. Create an API key (**SMTP & API → API keys**).
+3. Set `BREVO_API_KEY` and `MAIL_FROM` (the verified address).
+
+Once both are set:
+- New people type the emailed code before they're signed in.
+- Existing people who sign in with a password are asked for a code once. People who use Google aren't, because Google already verifies the address.
+
+Without these settings, sign-up doesn't check the address.
 
 ### Optional: Google sign-in
 
@@ -125,7 +150,7 @@ Adds **Continue with Google** to the sign-in and sign-up pages. Any Google accou
    ```
 
 **How accounts are matched:**
-- Someone who already has an account with the same (verified) email is linked to it.
+- Someone who already has an account with the same email is linked to it. If that account's email was never verified, its old password and Telegram link are removed and its other sessions are signed out, in case someone else created it. The owner can link Telegram and set a password again on their Profile page.
 - Otherwise a new account is created. The very first account becomes admin.
 - Google-only users can set a password later on their Profile page.
 
@@ -181,6 +206,13 @@ People can just talk. These commands are there when someone wants to be exact:
 | `/report` · `/report week` | This team's EOD / EOW summary, posted in the group |
 | `/chatid` · `/help` | Utilities |
 
+## Security
+
+- **Password tries:** 10 wrong ones for an account (or 50 from one network) within 15 minutes block password sign-in until the 15 minutes are up. Google sign-in and `/forgotpass` still work.
+- **Changing a password** signs out every other device.
+- **Tickets** can only be created in, or moved to, teams you belong to. Managers can use any team.
+- **Headers:** [`next.config.ts`](next.config.ts) sets a Content-Security-Policy and stops other sites from showing TaskTrack in a frame. If you add something from another site (an image, a script), allow it there.
+
 ## Troubleshooting
 
 - **AI requests time out (`APIConnectionTimeoutError`) while `curl` to api.groq.com works:** some firewalls and antivirus web filters drop the larger post-quantum TLS handshake that Node 24 sends. [`bot/env.ts`](bot/env.ts) already limits the bot to the classic key-exchange groups to avoid this. Set `TLS_ECDH_CURVE=auto` to restore Node's default.
@@ -191,7 +223,7 @@ People can just talk. These commands are there when someone wants to be exact:
 
 Everything runs on **one free Web Service**. The bot lives inside the website:
 - **Messages:** Telegram delivers each one to `/api/telegram/webhook` (a "webhook").
-- **Scheduled work:** a free external scheduler calls `/api/cron` every few minutes. That posts EOD/EOW reports, marks idle people offline, and keeps the free instance awake.
+- **Scheduled work:** a free external scheduler calls `/api/cron` every few minutes. That posts EOD/EOW reports, signs off anyone who forgot to go offline the day before, and keeps the free instance awake.
 
 [`render.yaml`](render.yaml) describes the service. You can use it as a Blueprint, or set the service up by hand:
 
@@ -226,15 +258,26 @@ The bot uses long polling, so it needs a process that stays running: a VPS with 
 
 ```
 bot/
-  index.ts        Telegram bot: commands, account linking, AI message handling, auto-offline
-  ai.ts           Groq prompt + validated JSON output
+  index.ts        Runs the bot on its own (long polling)
+  bot.ts          Commands, menus, account linking, message handling, questions back to the sender
+  ai.ts           Groq prompts + validated JSON output
+  llm.ts          The Groq client: which model answers, and which steps in
+  memory.ts       What the bot remembers of each conversation
+  changes.ts      Applies what a message (or an answer button) changes
+  ask.ts          Collects the data for answering questions
+  scheduler.ts    EOD / EOW posts, reminders, absence checks
+assets/fonts/     Noto fonts for the PDFs (SIL Open Font License)
 src/lib/
   services.ts     All data changes + activity logging (shared by bot and web)
-  models/         User, Task, ActivityLog
-  auth.ts         JWT session cookie, bcrypt passwords
+  models/         User, Team, Task, ActivityLog, PendingQuestion…
+  auth.ts         JWT session cookie
+  passwordLogin.ts  Password sign-in: limits wrong tries, checks the email is verified
+  reports.ts      Team EOD / EOW · personReport.ts and eod.ts: one person's
+  pdf.ts          PDF layout
 src/app/
-  (auth)/         /login, /register
-  (app)/          /tracker, /profile (require sign-in)
+  (auth)/         /login, /register, /reset-password
+  (app)/          /tracker, /team, /activity, /reports, /eod, /profile (require sign-in)
+  admin/          The admin's overview
   api/            auth, tracker, tasks, logs, me (profile, presence, telegram link)
 src/components/   TrackerView, ProfileView, ActivityLog, TaskModal, NavBar, ui
 ```

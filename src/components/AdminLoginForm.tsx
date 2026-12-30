@@ -9,6 +9,8 @@ import { PasswordInput } from "./ui";
 export default function AdminLoginForm({ signedInAs }: { signedInAs: string | null }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  /** Asked for once, if this account's email was never verified. null = not asked. */
+  const [code, setCode] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -17,7 +19,12 @@ export default function AdminLoginForm({ signedInAs }: { signedInAs: string | nu
     setBusy(true);
     setError(null);
     try {
-      await api("/api/auth/admin-login", { method: "POST", json: { email, password } });
+      const res = await api<{ needCode?: boolean }>("/api/auth/admin-login", { method: "POST", json: { email, password, code: code || undefined } });
+      if (res.needCode) {
+        setCode("");
+        setBusy(false);
+        return;
+      }
       // A full load, so the whole site picks up the admin session.
       window.location.href = "/admin";
     } catch (err) {
@@ -57,6 +64,13 @@ export default function AdminLoginForm({ signedInAs }: { signedInAs: string | nu
             <label className="label" htmlFor="admin-password">Password</label>
             <PasswordInput id="admin-password" value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="current-password" />
           </div>
+          {code !== null && (
+            <div>
+              <label className="label" htmlFor="admin-code">Code we emailed you</label>
+              <input id="admin-code" className="input tracking-[0.3em] uppercase" value={code} onChange={(e) => setCode(e.target.value)} maxLength={8} autoComplete="one-time-code" autoFocus />
+              <p className="mt-1.5 text-xs text-muted">Leave it empty and sign in again to get a new one.</p>
+            </div>
+          )}
           {error && <p className="rounded-lg bg-danger/10 px-3 py-2 text-sm text-danger">{error}</p>}
           <button className="btn-primary w-full py-2.5" disabled={busy}>
             {busy ? "Signing in…" : "Sign in to admin"}

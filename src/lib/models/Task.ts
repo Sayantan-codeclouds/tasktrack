@@ -71,6 +71,7 @@ TaskSchema.index({ assignee: 1, status: 1 });
 TaskSchema.index({ collaborators: 1, status: 1 });
 TaskSchema.index({ team: 1, status: 1 });
 TaskSchema.index({ updatedAt: -1 });
+TaskSchema.index({ deletedAt: -1 }, { partialFilterExpression: { deletedAt: { $type: "date" } } });
 
 // In dev, hot reload re-runs this file: drop the cached model so schema edits take effect.
 if (process.env.NODE_ENV !== "production" && models.Task) deleteModel("Task");

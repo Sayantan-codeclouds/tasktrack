@@ -39,6 +39,9 @@ export default function ProfileView() {
   // Every visit while Telegram isn't linked: walk them through linking it ("Later" closes it until next time).
   // Not in Admin view — the code it makes would let the admin's own Telegram be linked to this person.
   const [connecting, setConnecting] = useState(false);
+  // First Google sign-in to an account whose email was never verified (see the Google callback).
+  const [secured, setSecured] = useState(false);
+  useEffect(() => setSecured(new URLSearchParams(window.location.search).has("secured")), []);
   const askedToConnect = useRef(false);
   useEffect(() => {
     if (!data || askedToConnect.current) return;
@@ -79,6 +82,13 @@ export default function ProfileView() {
   return (
     <div className="space-y-6">
       <h1 className="text-2xl font-semibold tracking-tight">Profile</h1>
+
+      {secured && (
+        <p className="rounded-lg border border-accent/30 bg-accent-soft/60 px-4 py-3 text-sm" role="status">
+          Google confirmed this email is yours. To keep the account safe, we removed its old password and Telegram link. Link Telegram again below, and set a new
+          password if you want to sign in without Google.
+        </p>
+      )}
 
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_380px]">
         <div className="min-w-0 space-y-6">
@@ -537,7 +547,7 @@ function PasswordForm({ hasPassword, googleLinked, onSaved }: { hasPassword: boo
         json: { currentPassword: form.currentPassword || undefined, newPassword: form.newPassword },
       });
       setForm({ currentPassword: "", newPassword: "", confirm: "" });
-      setMsg({ ok: true, text: hasPassword ? "Password changed" : "Password set — you can now also sign in with email" });
+      setMsg({ ok: true, text: hasPassword ? "Password changed. Your other devices are signed out." : "Password set — you can now also sign in with email" });
       onSaved();
     } catch (err) {
       setMsg({ ok: false, text: (err as Error).message });

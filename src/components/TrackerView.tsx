@@ -82,7 +82,7 @@ const TEAM_PREF = "tt.tracker.team";
 const DELETED_PREF = "tt.tracker.deleted";
 
 export default function TrackerView() {
-  const { data, error } = usePolling<TrackerData>("/api/tracker", POLL_MS);
+  const { data, error } = usePolling<TrackerData>("/api/tracker", POLL_MS, { versioned: true });
   // "" = all teams; null = not decided yet (waits for the first data load).
   const [teamId, setTeamIdState] = useState<string | null>(null);
   const [person, setPerson] = useState("");
