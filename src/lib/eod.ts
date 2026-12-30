@@ -9,6 +9,7 @@ import { Task } from "./models/Task";
 import { adminUserIds } from "./admin";
 import { buildPersonReport, type PersonDay, type PersonReport } from "./personReport";
 import { formatDay, weekStart } from "./time";
+import { linesFor } from "./visibility";
 import { buildTeamReport, csvCell, partsText, type Period, type TicketRow } from "./reports";
 
 // A member's EOD / EOW page: an automatic draft from their day(s), which they can edit, save and download.
@@ -142,11 +143,11 @@ const contentOf = (doc: Partial<EodContent>): EodContent => ({
  * team's work — every open ticket and everything done, and by whom. A Manager covers all their teams,
  * a Team Lead the one team they lead. Null for everyone else.
  */
-async function overseerDraft(userId: string, period: Period, date: string): Promise<EodContent | null> {
+async function overseerDraft(userId: string, period: Period, date: string, teamIds: string[] | null): Promise<EodContent | null> {
   const me = await User.findById(userId).select("position").lean();
   const group = me?.position ? POSITION_GROUP[me.position] : null;
   if (group !== "management" && group !== "lead") return null;
-  const teams = await overseenTeams({ _id: userId, position: me!.position });
+  const teams = (await overseenTeams({ _id: userId, position: me!.position })).filter((t) => !teamIds || teamIds.includes(String(t._id)));
   if (!teams.length) return null;
   const hide = await adminUserIds();
 
@@ -211,9 +212,22 @@ async function overseerDraft(userId: string, period: Period, date: string): Prom
   return { login: "", logout: "", summary: summary.join("\n\n"), tasks: tasks.slice(0, EOD_LIMITS.rows), blockers: blockers.join("\n"), plan: plan.join("\n") };
 }
 
-export async function buildEodPage(userId: string, period: Period, date: string): Promise<EodPage | null> {
+/** A saved EOD without what it says about tickets in teams the reader doesn't see. */
+async function onlyTeams(content: EodContent, teamIds: string[]): Promise<EodContent> {
+  const keep = await linesFor(teamIds, [content.summary, content.blockers, content.plan, ...content.tasks.map((t) => t.ticket)]);
+  return {
+    ...content,
+    tasks: content.tasks.filter((t) => !t.ticket || keep(t.ticket)),
+    summary: keep(content.summary),
+    blockers: keep(content.blockers),
+    plan: keep(content.plan),
+  };
+}
+
+/** `teamIds`: the teams the reader sees, so someone in two teams doesn't bring one team's work to the other. Null: all. */
+export async function buildEodPage(userId: string, period: Period, date: string, teamIds: string[] | null = null): Promise<EodPage | null> {
   await connectDB();
-  const r = await buildPersonReport(userId, period, date);
+  const r = await buildPersonReport(userId, period, date, teamIds);
   if (!r) return null;
   const user = new Types.ObjectId(userId);
   const key = period === "day" ? r.from : weekStart(r.from);
@@ -222,10 +236,13 @@ export async function buildEodPage(userId: string, period: Period, date: string)
   const savedDays = new Map(
     (await ReportDoc.find({ user, period: "day", key: { $in: r.days.map((d) => d.day) } }).lean()).map((d) => [d.key, d]),
   );
-  const days = r.days.map((d) => {
-    const saved = savedDays.get(d.day);
-    return { day: d.day, person: d, content: saved ? contentOf(saved) : dayDraft(d, r), saved: Boolean(saved) };
-  });
+  const written = async (doc: Partial<EodContent>) => (teamIds ? onlyTeams(contentOf(doc), teamIds) : contentOf(doc));
+  const days = await Promise.all(
+    r.days.map(async (d) => {
+      const saved = savedDays.get(d.day);
+      return { day: d.day, person: d, content: saved ? await written(saved) : dayDraft(d, r), saved: Boolean(saved) };
+    }),
+  );
 
   const own =
     period === "day"
@@ -235,7 +252,7 @@ export async function buildEodPage(userId: string, period: Period, date: string)
           r,
         );
   // Managers and Team Leads: their teams' work instead (keeping their own login / logout).
-  const team = await overseerDraft(userId, period, r.from);
+  const team = await overseerDraft(userId, period, r.from, teamIds);
   const draft = team ? { ...team, login: own.login, logout: own.logout } : own;
   const [saved, download] = await Promise.all([ReportDoc.findOne({ user, period, key }).lean(), ReportDownload.findOne({ user, period, key }).lean()]);
 
@@ -250,7 +267,7 @@ export async function buildEodPage(userId: string, period: Period, date: string)
     saved: Boolean(saved),
     updatedAt: saved ? saved.updatedAt.toISOString() : null,
     downloadedAt: download ? download.at.toISOString() : null,
-    content: saved ? contentOf(saved) : draft,
+    content: saved ? await written(saved) : draft,
     draft,
     attendance: days.map(({ day, person, content }) => ({
       day,

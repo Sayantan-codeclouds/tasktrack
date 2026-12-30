@@ -61,7 +61,7 @@ export const rankOf = (p?: Position | null) => (p ? POSITION_RANK[p] : 0);
 /** Roles people can give themselves at sign-up — all of them: there's no approval step. */
 export const isSelfServeRole = (p: Position) => POSITIONS.includes(p);
 
-/** Managers and above (and admin) see and act on every team's tickets. */
+/** Managers and above (and admin) act on any ticket they see (which ones: lib/visibility.ts). */
 export const isManagerOrAbove = (u: Actor) => u.role === "admin" || rankOf(u.position) >= POSITION_RANK.manager;
 
 /** Managers (they then assign a Team Lead) and Team Leads (they assign an overseeing Manager) create teams. */
@@ -78,7 +78,7 @@ export function canManageTeam(u: Actor, team: { lead?: string | null; manager?: 
   return isManagerOrAbove(u) || (!!team.lead && team.lead === u._id) || (!!team.manager && team.manager === u._id);
 }
 
-/** EOD/EOW reports and day-by-day progress: Managers (any team) and Team Leads (their teams). */
+/** EOD/EOW reports and day-by-day progress: Managers and Team Leads, for the teams they see (lib/visibility.ts). */
 export function canViewTeamReports(u: Actor & { teamIds?: string[] }, teamId: string) {
   if (isManagerOrAbove(u)) return true;
   return rankOf(u.position) >= POSITION_RANK.team_lead && (u.teamIds ?? []).includes(teamId);

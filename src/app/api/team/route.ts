@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { jsonError, withUser } from "@/lib/api";
+import { directoryFilter, scopeFor, ticketFilter } from "@/lib/visibility";
 import { User, PUBLIC_USER_FIELDS } from "@/lib/models/User";
 import { Task } from "@/lib/models/Task";
 import { assignablePositions, canAssignRoles, canCreateTeams, canSetPosition } from "@/lib/constants";
@@ -13,15 +14,16 @@ export const GET = withUser(async (_req, { user }) => {
   if (!canCreateTeams(me)) return jsonError("Teams are managed by Team Leads and Managers", 403);
   const showEmail = canAssignRoles(me);
 
+  const scope = await scopeFor(user);
   const [members, counts] = await Promise.all([
     // The admin account is invisible to everyone else.
-    User.find(user.role === "admin" ? {} : { role: { $ne: "admin" } })
+    User.find({ $and: [user.role === "admin" ? {} : { role: { $ne: "admin" } }, await directoryFilter(scope)] })
       // Only the admin sees who is admin.
       .select(PUBLIC_USER_FIELDS + " requestedPosition" + (showEmail ? " email" : "") + (user.role === "admin" ? " role" : ""))
       .sort({ name: 1 })
       .lean(),
     Task.aggregate<{ _id: unknown; open: number; done: number }>([
-      { $match: { assignee: { $ne: null } } },
+      { $match: { $and: [{ assignee: { $ne: null } }, Task.find(ticketFilter(scope)).cast()] } },
       {
         $group: {
           _id: "$assignee",

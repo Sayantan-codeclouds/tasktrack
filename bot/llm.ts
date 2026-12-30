@@ -26,40 +26,56 @@ function groq() {
   return client;
 }
 
+/** The limits are per minute, so a busy moment passes by itself. Better a late 👍 than a lost update. */
+const MAX_WAIT_MS = 25_000;
+
 /** Every model is over its limit or failing. */
 export class AiUnavailableError extends Error {}
 
 export type ChatMessage = { role: "system" | "user" | "assistant"; content: string };
 
-/** Ask the models for `job` in turn. `accept` turns the text into a result; null means unusable, so the next model tries. */
+/**
+ * Ask the models for `job` in turn. `accept` turns the text into a result; null means unusable, so the next model tries.
+ * If they're all over their limit for the minute, wait for the first one that's free again.
+ */
 export async function complete<T>(job: Job, messages: ChatMessage[], opts: { json?: boolean; temperature?: number; accept: (text: string) => T | null }): Promise<T> {
-  const models = modelsFor(job);
-  const now = Date.now();
-  const awake = models.filter((m) => (restingUntil.get(m) ?? 0) <= now);
+  const giveUpAt = Date.now() + MAX_WAIT_MS;
+  let left = modelsFor(job);
   let last = "all models are over their limit";
-  for (const model of awake) {
-    const gptOss = model.includes("gpt-oss");
-    try {
-      const res = await groq().chat.completions.create({
-        model,
-        messages,
-        temperature: opts.temperature ?? 0,
-        ...(opts.json ? { response_format: { type: "json_object" as const } } : {}),
-        // Thinking stays out of the reply. The other settings only exist for gpt-oss.
-        ...(gptOss ? { reasoning_effort: job === "read" ? ("medium" as const) : ("low" as const) } : { reasoning_format: "hidden" as const }),
-      });
-      const result = opts.accept((res.choices[0]?.message?.content ?? "").trim());
-      if (result !== null) return result;
-      last = `${model}: unusable reply`;
-    } catch (err) {
-      const e = err as { status?: number; message?: string; headers?: Headers | Record<string, string> };
-      last = `${model}: ${e.status ?? ""} ${(e.message ?? "").slice(0, 160)}`;
-      if (e.status === 429) {
-        const h = e.headers instanceof Headers ? e.headers.get("retry-after") : e.headers?.["retry-after"];
-        restingUntil.set(model, Date.now() + Math.min(Math.max(Number(h) || 30, 2), 3600) * 1000);
+  while (left.length) {
+    for (const model of left) {
+      if ((restingUntil.get(model) ?? 0) > Date.now()) continue;
+      try {
+        const result = opts.accept(await ask(model, job, messages, opts));
+        if (result !== null) return result;
+        last = `${model}: unusable reply`;
+        left = left.filter((m) => m !== model);
+      } catch (err) {
+        const e = err as { status?: number; message?: string; headers?: Headers | Record<string, string> };
+        last = `${model}: ${e.status ?? ""} ${(e.message ?? "").slice(0, 160)}`;
+        if (e.status === 429) {
+          const h = e.headers instanceof Headers ? e.headers.get("retry-after") : e.headers?.["retry-after"];
+          restingUntil.set(model, Date.now() + Math.min(Math.max(Number(h) || 30, 2), 3600) * 1000);
+        } else left = left.filter((m) => m !== model);
       }
+      console.warn(`[ai] ${last}`);
     }
-    console.warn(`[ai] ${last}`);
+    if (!left.length) break;
+    const next = Math.min(...left.map((m) => restingUntil.get(m) ?? 0));
+    if (next > giveUpAt) break;
+    await new Promise((r) => setTimeout(r, Math.max(next - Date.now(), 0) + 50));
   }
   throw new AiUnavailableError(last);
+}
+
+async function ask(model: string, job: Job, messages: ChatMessage[], opts: { json?: boolean; temperature?: number }) {
+  const res = await groq().chat.completions.create({
+    model,
+    messages,
+    temperature: opts.temperature ?? 0,
+    ...(opts.json ? { response_format: { type: "json_object" as const } } : {}),
+    // Thinking stays out of the reply. The other settings only exist for gpt-oss.
+    ...(model.includes("gpt-oss") ? { reasoning_effort: job === "read" ? ("medium" as const) : ("low" as const) } : { reasoning_format: "hidden" as const }),
+  });
+  return (res.choices[0]?.message?.content ?? "").trim();
 }

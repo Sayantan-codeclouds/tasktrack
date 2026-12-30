@@ -3,23 +3,35 @@ import type { IActivityLog } from "./models/ActivityLog";
 import { ACTIVITY_TYPES, SOURCES, type ActivityType, type Source } from "./constants";
 
 /**
- * The original message may be read by whoever wrote it, and by everyone if it was written in a group. Entries from
- * before that was recorded count as private. `readerId` is null when an admin is viewing as someone else.
+ * The original message may be read by whoever wrote it, and by those who see the team if it was written in its group.
+ * Entries from before that was recorded count as private. `readerId` is null when an admin is viewing as someone else.
+ * `teamIds`: the teams the reader sees, null for all.
  */
-export function readableRawText(log: Pick<IActivityLog, "rawText" | "rawInGroup">, actorId: unknown, readerId: string | null) {
-  return log.rawInGroup || (readerId && actorId && String(actorId) === readerId) ? (log.rawText ?? null) : null;
+export function readableRawText(log: Pick<IActivityLog, "rawText" | "rawInGroup" | "team">, actorId: unknown, readerId: string | null, teamIds: string[] | null) {
+  return (log.rawInGroup && (teamIds === null || teamIds.includes(String(log.team ?? "")))) || (readerId && actorId && String(actorId) === readerId) ? (log.rawText ?? null) : null;
+}
+
+interface LogAccess {
+  withCursor?: boolean;
+  hideUserIds?: string[];
+  readerId?: string | null;
+  visible: QueryFilter<IActivityLog> | null;
+  teamIds: string[] | null;
 }
 
 /**
  * Builds the activity-log filter from query params shared by /api/logs and /api/logs/export:
  * user, task, type, source, from (ISO), to (ISO), q (text search). `before` is the paging cursor.
  * `readerId`: whose private messages the text search may look in (see readableRawText).
+ * `visible`: what the reader may see (activityFilter), null for everything. `teamIds`: the teams they see.
  */
 export function buildLogFilter(
   q: URLSearchParams,
-  { withCursor = true, hideUserIds = [] as string[], readerId = null as string | null } = {},
+  { withCursor = true, hideUserIds = [], readerId = null, visible, teamIds }: LogAccess,
 ): QueryFilter<IActivityLog> {
   const and: QueryFilter<IActivityLog>[] = [];
+
+  if (visible) and.push(visible);
 
   // Nothing by or about hidden accounts (the admin) for anyone else.
   if (hideUserIds.length) {
@@ -53,7 +65,7 @@ export function buildLogFilter(
   if (text) {
     const re = { $regex: text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").slice(0, 100), $options: "i" };
     and.push({
-      $or: [{ message: re }, { rawText: re, rawInGroup: true }, ...(readerId ? [{ rawText: re, actor: new Types.ObjectId(readerId) }] : [])],
+      $or: [{ message: re }, { rawText: re, rawInGroup: true, ...(teamIds ? { team: { $in: teamIds.map((id) => new Types.ObjectId(id)) } } : {}) }, ...(readerId ? [{ rawText: re, actor: new Types.ObjectId(readerId) }] : [])],
     });
   }
 

@@ -5,8 +5,8 @@ import { jsonError, withUser } from "@/lib/api";
 import { Task } from "@/lib/models/Task";
 import { Team } from "@/lib/models/Team";
 import { deleteTask, restoreTask, updateTask } from "@/lib/services";
-import { teamIdsForUser } from "@/lib/teams";
-import { PRIORITY, TASK_STATUS, canDeleteAnyTicket, canEditTicket, isManagerOrAbove } from "@/lib/constants";
+import { scopeFor, seesTeam, ticketFilter } from "@/lib/visibility";
+import { PRIORITY, TASK_STATUS, canDeleteAnyTicket, canEditTicket } from "@/lib/constants";
 import type { IUser } from "@/lib/models/User";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -26,13 +26,15 @@ const Body = z.object({
 
 async function loadEditable(id: string, user: IUser, deleted = false) {
   if (!isValidObjectId(id)) return null;
-  const task = await Task.findOne({ _id: id, deletedAt: deleted ? { $ne: null } : null }).select("assignee createdBy team collaborators").lean();
+  const scope = await scopeFor(user);
+  // A ticket they can't see doesn't exist for them, whatever their role.
+  const task = await Task.findOne({ $and: [ticketFilter(scope)], _id: id, deletedAt: deleted ? { $ne: null } : null }).select("assignee createdBy team collaborators").lean();
   if (!task) return null;
   const actor = {
     _id: String(user._id),
     role: user.role,
     position: user.position,
-    teamIds: await teamIdsForUser(user._id),
+    teamIds: scope.teamIds ?? undefined,
   };
   const ticket = {
     team: task.team ? String(task.team) : null,
@@ -42,7 +44,7 @@ async function loadEditable(id: string, user: IUser, deleted = false) {
   };
   return {
     task,
-    actor,
+    scope,
     allowed: canEditTicket(actor, ticket),
     canDelete: canDeleteAnyTicket(actor) || ticket.createdById === actor._id,
   };
@@ -59,8 +61,8 @@ export const PATCH = withUser<Ctx>(async (req, { params, user }) => {
   const body = Body.parse(await req.json());
   if (body.teamId && body.teamId !== String(found.task.team ?? "")) {
     if (!(await Team.exists({ _id: body.teamId }))) return jsonError("Team not found", 404);
-    if (!isManagerOrAbove(found.actor) && !found.actor.teamIds.includes(body.teamId)) {
-      return jsonError("You can only move tickets into teams you belong to", 403);
+    if (!seesTeam(found.scope, body.teamId)) {
+      return jsonError("You can only move tickets into your own teams", 403);
     }
   }
   const result = await updateTask(

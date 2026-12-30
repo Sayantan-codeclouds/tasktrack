@@ -4,6 +4,7 @@ import { isValidObjectId } from "mongoose";
 import { jsonError, withUser } from "@/lib/api";
 import { User } from "@/lib/models/User";
 import { logActivity } from "@/lib/services";
+import { directoryFilter, scopeFor } from "@/lib/visibility";
 import { POSITIONS, POSITION_LABEL, canSetPosition } from "@/lib/constants";
 
 type Ctx = { params: Promise<{ id: string }> };
@@ -20,7 +21,7 @@ export const PATCH = withUser<Ctx>(async (req, { params, user }) => {
   if (!isValidObjectId(id)) return jsonError("Member not found", 404);
   const body = Body.parse(await req.json());
 
-  const target = await User.findById(id);
+  const target = await User.findOne({ $and: [{ _id: id }, await directoryFilter(await scopeFor(user))] });
   // The admin account doesn't exist as far as anyone else is concerned.
   if (!target || (target.role === "admin" && user.role !== "admin")) return jsonError("Member not found", 404);
 

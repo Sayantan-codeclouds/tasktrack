@@ -9,6 +9,7 @@ import { canBeTeamLead, canBeTeamManager, canCreateTeams, canManageTeam, isManag
 import { createTeam } from "@/lib/teams";
 import { actorOf } from "@/lib/teamApi";
 import { hiddenIdsFor } from "@/lib/admin";
+import { scopeFor } from "@/lib/visibility";
 
 export const dynamic = "force-dynamic";
 
@@ -19,8 +20,9 @@ export const GET = withUser(async (_req, { user }) => {
   // The Team page is for Team Leads and Managers.
   if (!canCreateTeams(actor)) return jsonError("Teams are managed by Team Leads and Managers", 403);
   const hidden = new Set(await hiddenIdsFor(user));
+  const { teamIds } = await scopeFor(user);
   const [teams, counts] = await Promise.all([
-    Team.find()
+    Team.find(teamIds ? { _id: { $in: teamIds } } : {})
       .sort({ name: 1 })
       .populate<{ members: { user: { _id: unknown; name: string; position: Position | null; presence: string; telegramId: string | null } | null; via: string; addedAt: Date }[] }>(
         "members.user",

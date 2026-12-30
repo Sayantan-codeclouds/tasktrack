@@ -76,6 +76,16 @@ export interface Refs {
   foreign: Set<string>;
 }
 
+/** Work for, or shared with, someone who isn't among the people here. */
+export const namesStranger = (actions: AiAction[], refs: Refs) => {
+  const unknown = (ref?: string | null) => Boolean(ref) && !refs.members.some((m) => m.ref === ref);
+  return actions.some(
+    (a) =>
+      (a.type === "create_task" && (unknown(a.assignee) || a.collaborators?.some(unknown))) ||
+      (a.type === "update_task" && (unknown(a.assignee) || a.addPeople?.some(unknown) || a.removePeople?.some(unknown))),
+  );
+};
+
 /** The AI's actions with its refs looked up. Anything about a ticket that isn't there is dropped. */
 export function toChanges(actions: AiAction[], refs: Refs): Change[] {
   const taskId = (ref: string) => {
@@ -118,6 +128,8 @@ export function toChanges(actions: AiAction[], refs: Refs): Change[] {
         ];
       }
       case "create_task":
+        // For someone unknown: not made, rather than quietly given to the sender.
+        if (a.assignee && !personId(a.assignee)) return [];
         return [
           {
             type: a.type,
@@ -271,8 +283,10 @@ export async function applyChanges(ctx: Context, user: Person, changes: Change[]
         else if (res.task.status === "blocked" && target.status !== "blocked") replies.push(`⛔ Blocked: ${ticket(res.task)}${c.note ? ` — ${c.note}` : ""}`);
       } else {
         const assigneeId = new Types.ObjectId(c.assigneeId ?? String(user._id));
+        // Only within the same team: "already open" would otherwise name another team's ticket.
         const duplicate = await Task.findOne({
           assignee: assigneeId,
+          ...(actx.teamId ? { team: actx.teamId } : String(assigneeId) === String(user._id) ? {} : { team: null }),
           status: { $ne: "done" },
           title: { $regex: `^${escapeRegex(c.title)}$`, $options: "i" },
         })

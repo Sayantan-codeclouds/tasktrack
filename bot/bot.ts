@@ -1,5 +1,5 @@
-import { Bot, InlineKeyboard, InputFile, type Context } from "grammy";
-import type { ChatMember, UserFromGetMe } from "grammy/types";
+import { Bot, InlineKeyboard, InputFile, type BotConfig, type Context } from "grammy";
+import type { ChatMember } from "grammy/types";
 import type { Types } from "mongoose";
 import { User, type IUser } from "../src/lib/models/User";
 import { isBlocked } from "../src/lib/models/BlockedIdentity";
@@ -40,9 +40,11 @@ import {
   unlinkTeamChat,
   type TelegramPerson,
 } from "../src/lib/teams";
-import { answerQuestion, interpretMessage } from "./ai";
-import { askContext, overlap, visibleTeamIds, wordsOf } from "./ask";
-import { applyChanges, describeChanges, formatDue, ticket, toChanges, type Change, type Refs } from "./changes";
+import { answerQuestion, interpretMessage, plainKeys } from "./ai";
+import { askContext, overlap, wordsOf } from "./ask";
+import { groupTicketFilter, scopeFor, ticketFilter } from "../src/lib/visibility";
+import { connectDB } from "../src/lib/db";
+import { applyChanges, describeChanges, formatDue, namesStranger, ticket, toChanges, type Change, type Refs } from "./changes";
 import { recall, remember, type Turn } from "./memory";
 import { createResetLink } from "../src/lib/passwordReset";
 import { buildTeamPack, sendTeamPack } from "./scheduler";
@@ -104,8 +106,10 @@ async function ensureMember(team: TeamDoc | null, user: UserDoc) {
   await addMember(team._id, user._id, "telegram", { source: "telegram", teamId: team._id }, "active in the Telegram group");
 }
 
-async function openTasksFor(userId: Types.ObjectId) {
-  return Task.find({ $or: [{ assignee: userId }, { collaborators: userId }], status: { $ne: "done" } })
+/** Someone's open tickets. In a team's group only that team's, because everyone there can read them. */
+async function openTasksFor(userId: Types.ObjectId, team: TeamDoc | null) {
+  const here = team ? groupTicketFilter(team._id, userId) : {};
+  return Task.find({ $and: [here, { $or: [{ assignee: userId }, { collaborators: userId }] }], status: { $ne: "done" } })
     .sort({ createdAt: 1 })
     .lean();
 }
@@ -374,14 +378,62 @@ Commands (if you want to be exact) — or send /menu for buttons:
 /link <CODE> — link your account, or connect this group to a team
 /chatid — show this chat's id`;
 
+/** Telegram's limit for one message. */
+const MAX_MESSAGE = 4096;
+
 /** The original message, for the activity log. Outside a group, only the person who wrote it can read it there. */
 const said = (ctx: Context, text: string | null | undefined) => ({
   rawText: text ?? null,
   rawInGroup: ctx.chat?.type === "group" || ctx.chat?.type === "supergroup",
 });
 
-export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) {
-  const bot = new Bot(token, options?.botInfo ? { botInfo: options.botInfo } : undefined);
+export function createBot(token: string, options?: BotConfig<Context>) {
+  const bot = new Bot(token, options);
+
+  // Everything the bot sends, wherever it's sent from:
+  // · still arrives if the message it replies to was deleted meanwhile;
+  // · is cut into several messages, between lines, if it's longer than Telegram allows.
+  bot.api.config.use(async (send, method, payload, signal) => {
+    const p = payload as { text?: string; parse_mode?: string; reply_parameters?: object; reply_markup?: object };
+    if (p.reply_parameters) p.reply_parameters = { allow_sending_without_reply: true, ...p.reply_parameters };
+    if (method !== "sendMessage" || !p.text || p.text.length <= MAX_MESSAGE || p.parse_mode) return send(method, payload, signal);
+    const parts = [""];
+    for (const line of p.text.split("\n").flatMap((l) => l.match(/[^]{1,4000}/g) ?? [""])) {
+      if (parts[parts.length - 1].length + line.length + 1 > MAX_MESSAGE) parts.push(line);
+      else parts[parts.length - 1] += (parts[parts.length - 1] ? "\n" : "") + line;
+    }
+    const last = parts.pop()!;
+    const { reply_markup: _buttons, ...plain } = p;
+    for (const text of parts) await send(method, { ...plain, text } as typeof payload, signal);
+    return send(method, { ...p, text: last } as typeof payload, signal);
+  });
+
+  // Telegram delivers a message again if it isn't sure it arrived: once is enough.
+  const seen = new Set<number>();
+  // One person's messages in a chat are handled in the order they were sent, each after the one before is finished.
+  // Otherwise "login 50%" can land after "sorry, 80%" when the AI is slower on the first.
+  const queue = new Map<string, Promise<void>>();
+  bot.use(async (ctx, next) => {
+    const id = ctx.update.update_id;
+    if (seen.has(id)) return;
+    seen.add(id);
+    if (seen.size > 1000) seen.delete(seen.values().next().value!);
+
+    const key = `${ctx.chat?.id}:${ctx.from?.id}`;
+    const before = queue.get(key) ?? Promise.resolve();
+    let finished = () => {};
+    const mine = new Promise<void>((r) => (finished = r));
+    queue.set(key, mine);
+    try {
+      await before;
+      // The first message after a restart may come before anything else has opened the database.
+      await connectDB();
+      await next();
+    } finally {
+      finished();
+      if (queue.get(key) === mine) queue.delete(key);
+    }
+  });
 
   // "Open Telegram" on the Profile page opens t.me/<bot>?start=link_<CODE>: tapping Start links the account.
   bot.command("start", async (ctx) => {
@@ -584,23 +636,23 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     }
     const user = await findSender(ctx);
     if (!user) return NOT_LINKED;
-    const tasks = await openTasksFor(user._id);
+    const tasks = await openTasksFor(user._id, scope.team);
     if (!tasks.length) {
-      await ctx.reply(`${user.name}, you have no open tickets 🎉`);
+      await ctx.reply(scope.team ? `${user.name}, you have no open tickets in ${scope.team.name} 🎉` : `${user.name}, you have no open tickets 🎉`);
       return null;
     }
     const lines = tasks.map((t, i) => {
       const due = formatDue(t.dueDate);
       return `${i + 1}. ${ticket(t)} — ${TASK_STATUS_LABEL[t.status]}, ${t.progress}%${due ? ` (due ${due})` : ""}`;
     });
-    await ctx.reply(`${user.name}'s open tickets:\n${lines.join("\n")}`);
+    await ctx.reply(`${user.name}'s open tickets${scope.team ? ` in ${scope.team.name}` : ""}:\n${lines.join("\n")}`);
     return null;
   }
   bot.command("tasks", async (ctx) => noteFor(ctx, await replyMyTasks(ctx)));
 
-  async function taskByIndex(ctx: Context, userId: Types.ObjectId, raw: string | undefined) {
+  async function taskByIndex(ctx: Context, userId: Types.ObjectId, team: TeamDoc | null, raw: string | undefined) {
     const n = Number(raw);
-    const tasks = await openTasksFor(userId);
+    const tasks = await openTasksFor(userId, team);
     if (!Number.isInteger(n) || n < 1 || n > tasks.length) {
       await ctx.reply("Ticket number not found — use /tasks to see the numbers.");
       return null;
@@ -619,7 +671,7 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     // No number is a mistake, not 0%.
     const percent = pct ? Number(pct.replace("%", "")) : NaN;
     if (!Number.isFinite(percent) || percent < 0 || percent > 100) return ctx.reply("Usage: /progress <ticket #> <percent> [note]");
-    const task = await taskByIndex(ctx, user._id, idx);
+    const task = await taskByIndex(ctx, user._id, scope.team, idx);
     if (!task) return;
     await updateTask(
       task._id,
@@ -637,7 +689,7 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     await touch(user, ctx);
     await ensureMember(scope.team, user);
     const [idx] = argsOf(ctx).split(/\s+/);
-    const task = await taskByIndex(ctx, user._id, idx);
+    const task = await taskByIndex(ctx, user._id, scope.team, idx);
     if (!task) return;
     await updateTask(
       task._id,
@@ -1028,7 +1080,7 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
   // ---------- free text → AI ----------
 
   bot.on("message:text", async (ctx) => {
-    const text = ctx.msg.text.trim();
+    const text = plainKeys(ctx.msg.text.trim());
     if (text.startsWith("/") || text.length < 2) return;
     if (ctx.from.is_bot) return;
     const scope = await scopeOf(ctx);
@@ -1061,18 +1113,23 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     // People don't tag the bot again for every line of a conversation.
     const justTalked = !direct && history.some((t) => t.role === "assistant" && Date.now() - t.at.getTime() < TALKING_MS);
 
+    // What the AI gets to see: the group's team, or in private what the sender may see on the website. It can't repeat
+    // what it was never given.
+    const seen = await scopeFor(user);
+    const readable = team ? groupTicketFilter(team._id, user._id) : ticketFilter(seen);
     // In a team's group, the AI only assigns work within that team.
     const memberIds = team
       ? (await Team.findById(team._id).select("members.user").lean())?.members.map((m) => m.user) ?? []
-      : null;
+      : seen.peopleIds;
     const [ownTasks, assignedByMe, recentlyDone, members] = await Promise.all([
-      openTasksFor(user._id),
-      Task.find({ createdBy: user._id, assignee: { $ne: user._id }, status: { $ne: "done" } })
+      openTasksFor(user._id, team),
+      Task.find({ $and: [readable], createdBy: user._id, assignee: { $ne: user._id }, status: { $ne: "done" } })
         .sort({ updatedAt: -1 })
         .limit(10)
         .lean(),
       // Just finished — so "Badges, add @priya" still finds the ticket.
       Task.find({
+        $and: [readable],
         $or: [{ assignee: user._id }, { collaborators: user._id }, { createdBy: user._id }],
         status: "done",
         updatedAt: { $gte: new Date(Date.now() - 3 * 86_400_000) },
@@ -1080,7 +1137,7 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
         .sort({ updatedAt: -1 })
         .limit(10)
         .lean(),
-      User.find(memberIds ? { _id: { $in: memberIds } } : {})
+      User.find({ role: { $ne: "admin" }, ...(memberIds ? { _id: { $in: memberIds } } : {}) })
         .select("name telegramUsername position")
         .sort({ name: 1 })
         .lean(),
@@ -1089,6 +1146,7 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     let replyTask = null;
     if (reply) {
       replyTask = await Task.findOne({
+        $and: [readable],
         telegramChatId: String(ctx.chat.id),
         $or: [{ telegramMessageId: reply.message_id }, { telegramBotMessageId: reply.message_id }],
       }).lean();
@@ -1104,18 +1162,19 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
     // Not theirs: changing these needs the website's edit rule (checked when applying).
     const foreign = new Set<string>();
     if (named.length) {
-      for (const t of await Task.find({ number: { $in: named } }).lean()) {
+      for (const t of await Task.find({ $and: [readable], number: { $in: named } }).lean()) {
         if (taskPool.some((p) => String(p._id) === String(t._id))) continue;
         taskPool.unshift(t);
         foreign.add(String(t._id));
       }
     }
+    // Doesn't exist, or belongs to another team: the bot gives the same answer to both.
+    const notHere = [...new Set([...text.matchAll(/\bTT-(\d+)\b/gi)].map((m) => Number(m[1])))].filter((n) => !taskPool.some((t) => t.number === n)).map(ticketKey);
     if (replyTask && !taskPool.some((t) => String(t._id) === String(replyTask._id))) taskPool.push(replyTask);
     // Other people's tickets in the same teams that the message may be about, so it isn't taken for new work.
     const words = wordsOf(`${text}\n${quoted}`);
     if (words.length) {
-      const teamIds = await visibleTeamIds(user, team?._id ?? null);
-      const near = await Task.find({ status: { $ne: "done" }, _id: { $nin: taskPool.map((t) => t._id) }, team: teamIds ? { $in: teamIds } : { $ne: null } })
+      const near = await Task.find({ $and: [readable], status: { $ne: "done" }, _id: { $nin: taskPool.map((t) => t._id) } })
         .sort({ updatedAt: -1 })
         .limit(300)
         .lean();
@@ -1157,6 +1216,7 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
           username: member.telegramUsername ?? null,
           role: member.position ? POSITION_LABEL[member.position] : null,
         })),
+        notHere,
         replyToTaskRef: replyTask ? taskRefs.find((r) => String(r.task._id) === String(replyTask._id))?.ref : null,
         replyToText: reply && "text" in reply ? (reply.text ?? null) : null,
         addressedToBot: direct,
@@ -1176,8 +1236,23 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
       `[ai] ${team ? `[${team.name}] ` : ""}${user.name}: "${text.slice(0, 80)}" → ${JSON.stringify(result.actions)}${result.clarify ? ` ask ${JSON.stringify(result.clarify)}` : ""} (conf ${result.confidence}) ${result.reason}`,
     );
     const refs: Refs = { tasks: taskRefs, members: memberRefs, foreign };
-    const changes = toChanges(result.actions, refs);
-    const questions = result.actions.flatMap((a) => (a.type === "ask" ? [a.question] : []));
+    // A question it left unanswered, or answered off the cuff from the few tickets it gets to read a message with: look it up.
+    const unanswered = (direct || result.toBot) && !result.reply;
+    if (!result.actions.length && !result.dropped && !result.clarify && !notHere.length && text.includes("?") && (unanswered || /\bTT-\d/.test(result.reply ?? ""))) {
+      result.actions.push({ type: "ask", question: text });
+    }
+    // They wrote ticket numbers: only those tickets change, or ones whose title they also mention. The AI may not swap in
+    // another ticket for a number it can't find.
+    const keys = [...text.matchAll(/\bTT-(\d+)\b/gi)].map((m) => Number(m[1]));
+    const meant = (c: Change) => {
+      if (!keys.length || !("taskId" in c) || c.taskId === String(replyTask?._id)) return true;
+      const t = taskPool.find((x) => String(x._id) === c.taskId);
+      return Boolean(t && (keys.includes(t.number ?? -1) || overlap(t.title, wordsOf(text)) > 0));
+    };
+    const changes = toChanges(result.actions, refs).filter(meant);
+    const stranger = namesStranger(result.actions, refs);
+    // About a ticket that isn't here and nothing else: "can't find it" is the whole answer.
+    const questions = notHere.length && notHere.length === new Set(keys).size ? [] : result.actions.flatMap((a) => (a.type === "ask" ? [a.question] : []));
     // Untagged in a group, but the AI heard it was for the bot: answer. A change there still only gets its 👍.
     const addressed = direct || (result.toBot && !changes.length);
     const calling = result.actions.some((a) => a.type === "meeting_call");
@@ -1231,7 +1306,10 @@ export function createBot(token: string, options?: { botInfo?: UserFromGetMe }) 
         { chatId: String(ctx.chat.id), messageId: ctx.msg.message_id },
       );
       memory.push(...created);
-      if (lost && addressed) problems.push("I couldn't tell which ticket or person you meant for part of that. Can you name it?");
+      if (notHere.length && (addressed || lost || !/@\w/.test(text)))
+        problems.push(`🔍 I can't find ${notHere.join(", ")} here.${team ? " If it's another team's, ask me in a private chat." : ""}`);
+      else if (stranger) problems.push(`👤 I don't know everyone you named: they aren't ${team ? `in ${team.name}` : "in your teams"} on the tracker. So ${changes.length ? "I left them out" : "nothing was changed"}.`);
+      else if (lost && addressed) problems.push("I couldn't work out part of that. Can you tell me the ticket, person or date again?");
       if (applied || problems.length || toDelete.length) spoke = true;
 
       if (addressed) {

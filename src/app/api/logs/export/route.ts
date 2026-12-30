@@ -3,6 +3,7 @@ import { ActivityLog } from "@/lib/models/ActivityLog";
 import { getImpersonatorId } from "@/lib/auth";
 import { buildLogFilter, readableRawText } from "@/lib/logQuery";
 import { hiddenIdsFor } from "@/lib/admin";
+import { activityFilter, scopeFor } from "@/lib/visibility";
 import { ACTIVITY_LABEL } from "@/lib/constants";
 
 export const dynamic = "force-dynamic";
@@ -13,7 +14,9 @@ const MAX_ROWS = 10_000;
 export const GET = withUser(async (req, { user }) => {
   const q = new URL(req.url).searchParams;
   const readerId = (await getImpersonatorId()) ? null : String(user._id);
-  const logs = await ActivityLog.find(buildLogFilter(q, { withCursor: false, hideUserIds: await hiddenIdsFor(user), readerId }))
+  const scope = await scopeFor(user);
+  const access = { withCursor: false, hideUserIds: await hiddenIdsFor(user), readerId, visible: await activityFilter(scope), teamIds: scope.teamIds };
+  const logs = await ActivityLog.find(buildLogFilter(q, access))
     .sort({ createdAt: -1 })
     .limit(MAX_ROWS)
     .populate<{ user: { name: string } | null }>("user", "name")
@@ -39,7 +42,7 @@ export const GET = withUser(async (req, { user }) => {
       l.message,
       l.task?.title ?? "",
       l.source,
-      readableRawText(l, l.actor?._id, readerId) ?? "",
+      readableRawText(l, l.actor?._id, readerId, scope.teamIds) ?? "",
       l.aiConfidence != null ? `${Math.round(l.aiConfidence * 100)}%` : "",
     ]),
   ];

@@ -4,9 +4,8 @@ import { isValidObjectId } from "mongoose";
 import { jsonError, withUser } from "@/lib/api";
 import { Team } from "@/lib/models/Team";
 import { createTask } from "@/lib/services";
-import { teamIdsForUser } from "@/lib/teams";
-import { actorOf } from "@/lib/teamApi";
-import { PRIORITY, isManagerOrAbove } from "@/lib/constants";
+import { scopeFor, seesTeam } from "@/lib/visibility";
+import { PRIORITY } from "@/lib/constants";
 
 const Body = z.object({
   title: z.string().trim().min(2, "Title is too short").max(200),
@@ -22,8 +21,8 @@ const Body = z.object({
 export const POST = withUser(async (req, { user }) => {
   const body = Body.parse(await req.json());
   if (body.teamId && !(await Team.exists({ _id: body.teamId }))) return jsonError("Team not found", 404);
-  if (body.teamId && !isManagerOrAbove(actorOf(user)) && !(await teamIdsForUser(user._id)).includes(body.teamId)) {
-    return jsonError("You can only create tickets in teams you belong to", 403);
+  if (body.teamId && !seesTeam(await scopeFor(user), body.teamId)) {
+    return jsonError("You can only create tickets in your own teams", 403);
   }
   const task = await createTask(
     {

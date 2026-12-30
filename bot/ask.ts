@@ -5,8 +5,7 @@ import { Team } from "../src/lib/models/Team";
 import { User, type IUser } from "../src/lib/models/User";
 import { POSITION_LABEL, PRESENCE_LABEL, PRIORITY_LABEL, TASK_STATUS_LABEL, ticketKey } from "../src/lib/constants";
 import { adminUserIds } from "../src/lib/admin";
-import { overseenTeamIds } from "../src/lib/oversight";
-import { teamIdsForUser } from "../src/lib/teams";
+import { groupTicketFilter, scopeFor, ticketFilter } from "../src/lib/visibility";
 import { dayKey } from "../src/lib/time";
 
 const FILLER = new Set("the and for you what who how are was were with this that from have has can its it's our his her their please ticket tickets task tasks done open work working status progress today about make update need".split(" "));
@@ -36,19 +35,13 @@ const MAX_UPDATES = 40;
 /** Everything after the ticket list is short; this keeps a whole-company question under a model's limit. */
 const MAX_TICKET_CHARS = 11_000;
 
-/** The group's team; in a private chat, their own teams plus the ones they oversee. Null means every team. */
-export async function visibleTeamIds(asker: IUser, groupTeamId: Types.ObjectId | null): Promise<string[] | null> {
-  if (groupTeamId) return [String(groupTeamId)];
-  const overseen = await overseenTeamIds({ _id: asker._id, role: asker.role, position: asker.position ?? null });
-  return overseen === null ? null : [...new Set([...(await teamIdsForUser(asker._id)), ...overseen])];
-}
-
 /**
  * Everything the asker may see, as text for the AI to answer from: their teams (the group's team in a group;
  * in a private chat their own teams plus the ones they oversee), the people, the tickets and recent updates.
  */
 export async function askContext(asker: IUser, groupTeamId: Types.ObjectId | null, howTo: string | null, timeZone: string, question = "") {
-  const teamIds = await visibleTeamIds(asker, groupTeamId);
+  const scope = await scopeFor(asker);
+  const teamIds = groupTeamId ? [String(groupTeamId)] : scope.teamIds;
   const hidden = new Set(await adminUserIds());
 
   const teams = await Team.find(teamIds ? { _id: { $in: teamIds } } : {})
@@ -68,18 +61,11 @@ export async function askContext(asker: IUser, groupTeamId: Types.ObjectId | nul
   const time = (d: Date) => new Intl.DateTimeFormat("en-GB", { timeZone, day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false }).format(d);
   const day = (d: Date) => new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "short", day: "numeric", month: "short" }).format(d);
 
-  // Tickets: the teams' own, plus team-less ones on these people.
-  const ids = (xs: string[]) => xs.map((x) => new Types.ObjectId(x));
-  const where = {
-    $or: [
-      ...(teamIds ? [{ team: { $in: ids(teamIds) } }] : [{ team: { $ne: null } }]),
-      { team: null, $or: [{ assignee: { $in: ids(peopleIds) } }, { collaborators: { $in: ids(peopleIds) } }] },
-    ],
-  };
+  const where = groupTeamId ? groupTicketFilter(groupTeamId, asker._id) : ticketFilter(scope);
   const since = new Date(Date.now() - DONE_DAYS * 86_400_000);
   // Open ones first, so a long done list never pushes them out.
-  const open = await Task.find({ ...where, status: { $ne: "done" } }).sort({ updatedAt: -1 }).limit(MAX_TASKS).lean();
-  const done = await Task.find({ ...where, status: "done", completedAt: { $gte: since } })
+  const open = await Task.find({ $and: [where], status: { $ne: "done" } }).sort({ updatedAt: -1 }).limit(MAX_TASKS).lean();
+  const done = await Task.find({ $and: [where], status: "done", completedAt: { $gte: since } })
     .sort({ completedAt: -1 })
     .limit(100)
     .lean();
@@ -101,7 +87,12 @@ export async function askContext(asker: IUser, groupTeamId: Types.ObjectId | nul
     createdAt: { $gte: new Date(Date.now() - UPDATE_DAYS * 86_400_000) },
     // Who's online is in PEOPLE and new tickets are in TICKETS, so just the work.
     type: { $in: ["task_progress", "task_status", "task_completed", "eod_note"] },
-    $or: [{ task: { $in: tasks.map((t) => t._id) } }, { user: { $in: ids(peopleIds) } }],
+    // Only about these tickets. What a teammate did for another team they're in stays there.
+    $or: [
+      { task: { $in: tasks.map((t) => t._id) } },
+      { type: "eod_note", ...(teamIds ? { team: { $in: teamIds.map((id) => new Types.ObjectId(id)) } } : {}) },
+      ...(groupTeamId ? [] : [{ type: "eod_note" as const, user: asker._id }]),
+    ],
   })
     .sort({ createdAt: -1 })
     .limit(MAX_UPDATES)
@@ -109,6 +100,7 @@ export async function askContext(asker: IUser, groupTeamId: Types.ObjectId | nul
     .lean();
 
   const lines = [
+    teamIds ? `THIS IS ALL YOU CAN SEE HERE: ${groupTeamId ? `team ${teams[0]?.name ?? ""}, because this is its Telegram group` : "the asker's own teams"}. Other teams and their people exist but aren't in the data.` : null,
     `TEAMS:\n${
       teams
         .map((t) =>

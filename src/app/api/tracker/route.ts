@@ -5,6 +5,7 @@ import { Task } from "@/lib/models/Task";
 import { Team } from "@/lib/models/Team";
 import { ensureTicketNumbers } from "@/lib/services";
 import { hiddenIdsFor } from "@/lib/admin";
+import { scopeFor, seesTeam, ticketFilter } from "@/lib/visibility";
 import { appTimeZone, dayKey, startOfDay } from "@/lib/time";
 import { trackerVersion } from "@/lib/trackerVersion";
 
@@ -15,7 +16,7 @@ const DONE_WINDOW_DAYS = 30;
 // Tasks created before ticket numbers existed get numbered once per server start.
 let backfilled: Promise<unknown> | null = null;
 
-/** GET /api/tracker[?v=<version>] — the whole board, or just { unchanged: true } if nothing has changed since that version. */
+/** GET /api/tracker[?v=<version>] — everything on the board they may see, or just { unchanged: true } if nothing has changed since that version. */
 export const GET = withUser(async (req, { user }) => {
   backfilled ??= ensureTicketNumbers().catch(() => (backfilled = null));
   await backfilled;
@@ -25,11 +26,11 @@ export const GET = withUser(async (req, { user }) => {
   const doneSince = new Date(Date.now() - DONE_WINDOW_DAYS * 86_400_000);
 
   const hidden = new Set(await hiddenIdsFor(user));
-  const [members, allTasks, teams, deletedTasks] = await Promise.all([
-    // The admin account is invisible to everyone else.
-    User.find(hidden.size ? { _id: { $nin: [...hidden] } } : {}).select(PUBLIC_USER_FIELDS).sort({ name: 1 }).lean(),
+  const scope = await scopeFor(user);
+  const mayRead = ticketFilter(scope);
+  const [allTasks, allTeams, deletedTasks] = await Promise.all([
     // (teams fetched alongside so the board can switch between them)
-    Task.find({ $or: [{ status: { $ne: "done" } }, { completedAt: { $gte: doneSince } }] })
+    Task.find({ $and: [mayRead, { $or: [{ status: { $ne: "done" } }, { completedAt: { $gte: doneSince } }] }] })
       .populate("assignee", "name")
       .populate("collaborators", "name")
       .populate("createdBy", "name")
@@ -37,7 +38,7 @@ export const GET = withUser(async (req, { user }) => {
       .lean(),
     Team.find().select("name color members.user telegramChatId lead manager shiftStart shiftEnd").sort({ name: 1 }).lean(),
     // The board's hidden "Deleted" column: the last 30 days, restorable.
-    Task.find({ deletedAt: { $gte: doneSince } })
+    Task.find({ $and: [mayRead], deletedAt: { $gte: doneSince } })
       .populate("assignee", "name")
       .populate("collaborators", "name")
       .populate("createdBy", "name")
@@ -46,6 +47,16 @@ export const GET = withUser(async (req, { user }) => {
       .limit(100)
       .lean(),
   ]);
+  const teams = allTeams.filter((t) => seesTeam(scope, t._id));
+  // Their teams' people, plus anyone else on a ticket they see (so the ticket form can show them).
+  const onTickets = allTasks.flatMap((t) => [t.assignee, ...(t.collaborators ?? [])]).flatMap((p) => (p ? [String((p as unknown as { _id: unknown })._id)] : []));
+  const members = await User.find({
+    // The admin account is invisible to everyone else.
+    _id: { $nin: [...hidden], ...(scope.peopleIds ? { $in: [...new Set([...scope.peopleIds, ...onTickets])] } : {}) },
+  })
+    .select(PUBLIC_USER_FIELDS)
+    .sort({ name: 1 })
+    .lean();
   // Hide the admin's own tickets and any trace of them on other tickets.
   type Ref = { _id: unknown; name: string } | null;
   const isHidden = (r: unknown) => !!r && hidden.has(String((r as { _id: unknown })._id));

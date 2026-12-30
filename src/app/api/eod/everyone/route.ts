@@ -3,6 +3,7 @@ import { jsonError, withUser } from "@/lib/api";
 import { buildEodPage, eodCsv, type EodPage } from "@/lib/eod";
 import { renderEveryoneEodPdf } from "@/lib/eodPdf";
 import { eodPeopleFor } from "@/lib/eodAccess";
+import { scopeFor } from "@/lib/visibility";
 import { appTimeZone, dayKey, isYmd, weekStart, addDays } from "@/lib/time";
 
 export const dynamic = "force-dynamic";
@@ -19,7 +20,8 @@ export const GET = withUser(async (req, { user }) => {
   const people = (await eodPeopleFor(user)).filter((p) => !p.me);
   if (!people.length) return jsonError("Only Team Leads and Managers can see everyone's EOD", 403);
 
-  const pages = (await Promise.all(people.map((p) => buildEodPage(p._id, period, date)))).filter((p): p is EodPage => !!p);
+  const { teamIds } = await scopeFor(user);
+  const pages = (await Promise.all(people.map((p) => buildEodPage(p._id, period, date, teamIds)))).filter((p): p is EodPage => !!p);
   const from = period === "day" ? date : weekStart(date);
   const to = period === "day" ? date : addDays(from, 6);
   const name = `everyone-${period === "day" ? "eod" : "eow"}-${from}`;

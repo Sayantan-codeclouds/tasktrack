@@ -20,6 +20,8 @@ services:
       # --- secrets you paste in ---
       - key: MONGODB_URI
         sync: false
+      - key: COMPANY_ID
+        sync: false # one site per company: the customer's short name, e.g. acme (see NEW-COMPANY.md)
       - key: TELEGRAM_BOT_TOKEN
         sync: false
       - key: GROQ_API_KEY
