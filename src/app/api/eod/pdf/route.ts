@@ -1,7 +1,7 @@
 import { jsonError, withUser } from "@/lib/api";
 import { buildEodPage, eodCsv, eodFileName, markEodDownloaded } from "@/lib/eod";
 import { renderEodPdf } from "@/lib/eodPdf";
-import { eodTargetFor } from "@/lib/eodAccess";
+import { eodTargetFor, eodTeamsFor } from "@/lib/eodAccess";
 import { todayForUser } from "@/lib/teams";
 import { isYmd } from "@/lib/time";
 
@@ -14,7 +14,7 @@ export const GET = withUser(async (req, { user }) => {
   if (!target) return jsonError("You can't see this person's EOD", 403);
   const period = q.get("period") === "week" ? "week" : "day";
   const date = q.get("date");
-  const page = await buildEodPage(target, period, isYmd(date) ? date : await todayForUser(target));
+  const page = await buildEodPage(target, period, isYmd(date) ? date : await todayForUser(target), await eodTeamsFor(user, target));
   if (!page) return jsonError("Not found", 404);
   const mine = target === String(user._id);
 

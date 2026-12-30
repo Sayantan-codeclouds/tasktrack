@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { jsonError, withUser } from "@/lib/api";
 import { buildEodPage, EOD_LIMITS, resetEod, saveEod } from "@/lib/eod";
-import { eodPeopleFor, eodTargetFor } from "@/lib/eodAccess";
+import { eodPeopleFor, eodTargetFor, eodTeamsFor } from "@/lib/eodAccess";
 import { appTimeZone, dayKey, isYmd, weekStart } from "@/lib/time";
 import type { Period } from "@/lib/reports";
 
@@ -25,7 +25,7 @@ export const GET = withUser(async (req, { user }) => {
   const p = params(q);
   const target = await eodTargetFor(user, q.get("user"));
   if (!target) return jsonError("You can't see this person's EOD", 403);
-  const [page, people] = await Promise.all([buildEodPage(target, p.period, p.date), eodPeopleFor(user)]);
+  const [page, people] = await Promise.all([buildEodPage(target, p.period, p.date, await eodTeamsFor(user, target)), eodPeopleFor(user)]);
   if (!page) return jsonError("Not found", 404);
   return NextResponse.json({ page, people, readOnly: target !== String(user._id) });
 });

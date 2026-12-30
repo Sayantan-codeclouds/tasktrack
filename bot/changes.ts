@@ -271,8 +271,10 @@ export async function applyChanges(ctx: Context, user: Person, changes: Change[]
         else if (res.task.status === "blocked" && target.status !== "blocked") replies.push(`⛔ Blocked: ${ticket(res.task)}${c.note ? ` — ${c.note}` : ""}`);
       } else {
         const assigneeId = new Types.ObjectId(c.assigneeId ?? String(user._id));
+        // Only within the same team: "already open" would otherwise name another team's ticket.
         const duplicate = await Task.findOne({
           assignee: assigneeId,
+          ...(actx.teamId ? { team: actx.teamId } : String(assigneeId) === String(user._id) ? {} : { team: null }),
           status: { $ne: "done" },
           title: { $regex: `^${escapeRegex(c.title)}$`, $options: "i" },
         })

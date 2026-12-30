@@ -72,6 +72,8 @@ export interface InterpretInput {
   tasks: { ref: string; key: string; title: string; status: TaskStatus; progress: number; assignee: string | null; dueDate: string | null; priority: Priority }[];
   /** Team members, keyed by short refs like "M1". */
   members: { ref: string; name: string; username: string | null; role: string | null }[];
+  /** Ticket keys in the message that aren't in `tasks`: they don't exist, or belong to another team. */
+  notHere?: string[];
   /** The task the message is replying to, if any. */
   replyToTaskRef?: string | null;
   replyToText?: string | null;
@@ -160,6 +162,7 @@ Action types:
    - question: the question, self-contained (resolve "it" / "that" from the replied-to message).
    - Also "what should I work on next?", "summarise the week", "who's overloaded?": anything that needs a look at the tracker.
      TASKS below is only a part of the tracker, so never answer such questions in "reply" yourself; emit ask.
+   - Also when the person or team asked about isn't in MEMBERS ("what are Rahul's pending tasks?") → still ask, never silence: the answer then says what can be seen here.
    - NOT for questions about what you are able to do ("can you delete my tickets?") → answer in "reply".
    - NOT when it's asked of a specific teammate ("@ravi how's the banner going?", "Priya, are you done?") — they'll answer.
    - When the message is ADDRESSED TO THE BOT (see below), any question about the work or the tracker is for you.
@@ -258,6 +261,9 @@ export async function interpretMessage(input: InterpretInput): Promise<Interpret
             .join("\n")
         : "(none)"
     }`,
+    input.notHere?.length
+      ? `NOT FOUND HERE: ${input.notHere.join(", ")}. No action for these and no guessing. In "reply", say you can't find that ticket here; you don't know whether it exists. In a group, add that they can ask you in a private chat.`
+      : null,
     `MEMBERS:\n${input.members
       .map((m) => `${m.ref}: ${m.name}${m.username ? ` (@${m.username})` : ""}${m.role ? ` — ${m.role}` : ""}`)
       .join("\n")}`,
@@ -340,6 +346,7 @@ const ANSWER_PROMPT = `Answer the question from the TRACKER DATA only.
 - For progress, give status, percent, who's on it and the latest update with its time if there is one.
 - Match loosely: "Auxre" means tickets with Auxre in the title; a website name matches tickets about that site.
 - If several tickets match, list them. If nothing matches, say so plainly and don't guess.
+- Someone who isn't in PEOPLE, or a team that isn't in TEAMS: say you can only see this team's work here (in a private chat: their own teams' work), so you can't tell. Never "they have no tickets", and never whether they exist.
 - Advice ("what should I do next?", "are we on track?") → a clear recommendation with the reason: overdue first, then blocked, urgent / high priority, nearest due date, then what's nearly finished.
 - "OVERDUE" and COUNTS are worked out for you: use them as they are, don't recount.
 - Broad questions ("how is the team doing?", "summarise the week") → 2-4 sentences like a colleague would say it: how things stand, what needs attention and why,

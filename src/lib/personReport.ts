@@ -6,6 +6,7 @@ import { Task } from "./models/Task";
 import { ActivityLog } from "./models/ActivityLog";
 import { POSITION_LABEL, TASK_STATUS, ticketKey, type Position, type TaskStatus } from "./constants";
 import { addDays, appTimeZone, dayOffset, startOfDay, weekdayOf, weekStart, workDayKey, workDayStart } from "./time";
+import { linesFor } from "./visibility";
 import { presenceChangeAt, reportWorkDays, type Period } from "./reports";
 
 // One person's EOD (a day) or EOW (a week — simply that week's EODs, plus totals),
@@ -72,7 +73,8 @@ type Meta = Record<string, unknown> | null | undefined;
 const num = (v: unknown) => (typeof v === "number" ? v : undefined);
 const isStatus = (v: unknown): v is TaskStatus => typeof v === "string" && (TASK_STATUS as readonly string[]).includes(v);
 
-export async function buildPersonReport(userId: string, period: Period, date: string): Promise<PersonReport | null> {
+/** `teamIds`: only their work in these teams (and in none), for a reader who doesn't see the rest. Null: all of it. */
+export async function buildPersonReport(userId: string, period: Period, date: string, teamIds: string[] | null = null): Promise<PersonReport | null> {
   await connectDB();
   const user = await User.findById(userId).select("name email position").lean();
   if (!user) return null;
@@ -83,11 +85,13 @@ export async function buildPersonReport(userId: string, period: Period, date: st
   const to = dayList[dayList.length - 1];
   const workDays = reportWorkDays();
 
-  const teams = await Team.find({ $or: [{ "members.user": id }, { lead: id }, { manager: id }] })
+  const readable = teamIds ? { team: { $in: [null, ...teamIds] } } : {};
+  const theirTeams = await Team.find({ $or: [{ "members.user": id }, { lead: id }, { manager: id }] })
     .select("name shiftStart shiftEnd")
     .sort({ name: 1 })
     .lean();
-  const shiftTeam = teams.find((t) => t.shiftStart && t.shiftEnd);
+  const teams = theirTeams.filter((t) => !teamIds || teamIds.includes(String(t._id)));
+  const shiftTeam = theirTeams.find((t) => t.shiftStart && t.shiftEnd);
   const shift = shiftTeam ? { start: shiftTeam.shiftStart!, end: shiftTeam.shiftEnd! } : null;
   // A night shift counts as the day it started on.
   const offset = dayOffset(shift?.start, shift?.end);
@@ -108,9 +112,12 @@ export async function buildPersonReport(userId: string, period: Period, date: st
     .sort({ createdAt: 1 })
     .lean();
 
+  const noteText = (l: (typeof logs)[number]) => String((l.meta as Meta)?.text ?? l.message);
+  const keep = teamIds ? await linesFor(teamIds, logs.filter((l) => l.type === "eod_note").map(noteText)) : (text: string) => text;
+
   // ---------- tickets, day by day (only their own actions; anonymous admin edits don't count) ----------
   const taskIds = [...new Set(logs.filter((l) => l.task && TICKET_TYPES.has(l.type)).map((l) => String(l.task)))];
-  const tasks = new Map((await Task.find({ _id: { $in: taskIds } }).select("number title status progress").lean()).map((t) => [String(t._id), t]));
+  const tasks = new Map((await Task.find({ _id: { $in: taskIds }, ...readable }).select("number title status progress").lean()).map((t) => [String(t._id), t]));
   const perDay = new Map<string, Map<string, PersonTicket>>();
 
   for (const l of logs) {
@@ -119,8 +126,10 @@ export async function buildPersonReport(userId: string, period: Period, date: st
     if (!d) continue;
     const at = l.createdAt.toISOString();
 
+    if (l.type === "eod_note" && teamIds && l.team && !teamIds.includes(String(l.team))) continue;
     if (l.type === "eod_note" && String(l.user) === userId) {
-      const text = typeof meta?.text === "string" ? meta.text : l.message;
+      const text = keep(typeof meta?.text === "string" ? meta.text : l.message);
+      if (!text.trim()) continue;
       d.eodNotes.push({ at, text });
       d.timeline.push({ at, text: `EOD note: ${text}` });
       continue;
@@ -129,7 +138,7 @@ export async function buildPersonReport(userId: string, period: Period, date: st
     const actor = meta?.byAdmin ? "" : String(l.actor ?? l.user ?? "");
     if (actor !== userId) continue;
     const task = tasks.get(String(l.task));
-    if (!task) continue; // deleted since
+    if (!task) continue; // deleted since, or not for this reader
 
     const key = ticketKey(task.number);
     const tickets = perDay.get(d.day) ?? new Map<string, PersonTicket>();
@@ -223,7 +232,7 @@ export async function buildPersonReport(userId: string, period: Period, date: st
     }
   }
 
-  const open = await Task.find({ $or: [{ assignee: id }, { collaborators: id }], status: { $ne: "done" } })
+  const open = await Task.find({ $or: [{ assignee: id }, { collaborators: id }], status: { $ne: "done" }, ...readable })
     .select("number title status progress dueDate")
     .sort({ status: 1, updatedAt: -1 })
     .limit(30)

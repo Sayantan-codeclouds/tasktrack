@@ -5,6 +5,7 @@ import { Team } from "./models/Team";
 import { overseenTeamIds } from "./oversight";
 import { User, type IUser } from "./models/User";
 import { hiddenIdsFor } from "./admin";
+import { scopeFor } from "./visibility";
 
 /**
  * Whose EOD / EOW a viewer may open (read-only unless it's their own): themselves, plus the people in
@@ -32,6 +33,11 @@ export async function eodPeopleFor(viewer: IUser) {
     { _id: me._id, name: viewer.name, position: viewer.position ?? null, me: true },
     ...others.map((u) => ({ _id: String(u._id), name: u.name, position: u.position ?? null, me: false })),
   ];
+}
+
+/** The teams whose work the viewer may read in someone's EOD: all of it in their own, else the teams they see. */
+export async function eodTeamsFor(viewer: IUser, target: string) {
+  return target === String(viewer._id) ? null : (await scopeFor(viewer)).teamIds;
 }
 
 /** The person whose EOD the request is for — the viewer, unless ?user= names someone they may see. */

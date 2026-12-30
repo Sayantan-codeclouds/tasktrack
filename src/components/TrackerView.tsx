@@ -116,7 +116,7 @@ export default function TrackerView() {
     return () => clearTimeout(id);
   }, [toast]);
 
-  // Pick the starting team: last choice, else your own team (managers see all teams).
+  // Pick the starting team: last choice, else your own team (managers start with all of theirs).
   useEffect(() => {
     if (!data || teamId !== null) return;
     const valid = (id: string | null) => id === "" || data.teams.some((t) => t._id === id);
@@ -280,7 +280,7 @@ export default function TrackerView() {
               ? team.telegramLinked
                 ? "Live from this team's Telegram group · drag tickets to change their status"
                 : "This team's Telegram group isn't connected yet — connect it on the Team page"
-              : "Every team's tickets · drag tickets to change their status"}
+              : "Tickets from every team you see · drag tickets to change their status"}
           </p>
         </div>
         <div className="flex gap-2">

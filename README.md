@@ -42,9 +42,26 @@ Everyone else picks their role when they sign up, including Team Lead, Manager a
 | Role | Tickets | Assigning roles |
 |---|---|---|
 | **Admin** | Edit, move, delete any | Anyone, any role (including their own) |
-| **Senior Manager**, **Manager** | Edit, move, delete any | Only people ranked below them, only to roles below their own |
-| **Team Lead** | Edit and move tickets of **their own teams** (plus tickets without a team). Create teams; run the ones they lead | — |
+| **Senior Manager**, **Manager** | Edit, move, delete any they can see | Only people ranked below them, only to roles below their own |
+| **Team Lead** | Edit and move tickets of **their own teams** (plus their people's tickets without a team). Create teams; run the ones they lead | — |
 | **Senior / Junior Developer**, **Senior / Junior Designer** | Their own (assigned to them or created by them) | — |
+
+### Who sees what
+
+One rule for the website, the bot and the reports: [`src/lib/visibility.ts`](src/lib/visibility.ts).
+
+| Role | Sees |
+|---|---|
+| **Admin**, **Senior Manager** | Every team |
+| **Manager** | The teams they manage or are in. A Manager with no team sees every team |
+| **Team Lead** | The teams they lead or are in |
+| **Everyone else** | The teams they're in |
+
+Everyone also sees tickets they're on or created. A ticket without a team is seen by the people on it and by their Team Lead and Manager.
+
+- **In a team's Telegram group** the bot only knows that team, whoever asks, because everyone in the group reads the answer. `/tasks` lists that team's tickets there; in a private chat it lists them all. For a ticket number from another team the bot says it can't find it, the same as for one that doesn't exist.
+- **People in two teams** write one EOD. Each team's lead gets the tickets of their own team, without lines that name another team's ticket. Text that describes other work *without* a ticket number can't be recognised, and stays.
+- **Online status** (and its note, such as "lunch") is one per person, so all their teams see it.
 
 Role changes are recorded in the activity log. The AI knows everyone's role, so "designer, please make the banner" in Telegram assigns it to the designer. If several people share that role, the AI doesn't pick one at random: it lowers its confidence and leaves the ticket unassigned.
 
@@ -101,6 +118,7 @@ cp .env.example .env.local   # then fill in the values
 | Variable | Notes |
 |---|---|
 | `MONGODB_URI` | e.g. `mongodb://127.0.0.1:27017/tasktrack` or your Atlas URI |
+| `COMPANY_ID` | Optional. For running one site per company: ties the database to this name. See [NEW-COMPANY.md](NEW-COMPANY.md) |
 | `JWT_SECRET` | Long random string (`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`) |
 | `ALLOW_REGISTRATION` | `false` closes sign-ups after the first account |
 | `ADMIN_EMAILS` | Comma-separated emails that are always admin, and the only ones that can be |
@@ -210,7 +228,7 @@ People can just talk. These commands are there when someone wants to be exact:
 
 - **Password tries:** 10 wrong ones for an account (or 50 from one network) within 15 minutes block password sign-in until the 15 minutes are up. Google sign-in and `/forgotpass` still work.
 - **Changing a password** signs out every other device.
-- **Tickets** can only be created in, or moved to, teams you belong to. Managers can use any team.
+- **Tickets** can only be created in, or moved to, teams you can see.
 - **Headers:** [`next.config.ts`](next.config.ts) sets a Content-Security-Policy and stops other sites from showing TaskTrack in a frame. If you add something from another site (an image, a script), allow it there.
 
 ## Troubleshooting
@@ -244,6 +262,10 @@ Everything runs on **one free Web Service**. The bot lives inside the website:
 5. **Don't run `npm run bot` against the same bot token.** It refuses to start while the live site holds the webhook. For local development, use a separate test bot.
 
 If you'd rather run the bot as its own always-on Background Worker (Render Starter plan), use `npm run bot` as the worker's start command and leave `TELEGRAM_WEBHOOK_SECRET` unset on the web service.
+
+## One site per company
+
+To run TaskTrack for several companies, give each its own site, database and bot: [NEW-COMPANY.md](NEW-COMPANY.md).
 
 ## Production
 

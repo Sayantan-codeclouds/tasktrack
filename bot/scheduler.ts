@@ -58,7 +58,7 @@ export async function buildTeamPack(report: TeamReport, date: string): Promise<T
     (m) => m.inTeam && !(m.position && POSITION_GROUP[m.position] === "management") && report.days.some((d) => wasAround(m, d)),
   );
   for (const m of due) {
-    const page = await buildEodPage(m._id, report.period, date);
+    const page = await buildEodPage(m._id, report.period, date, [report.team._id]);
     if (page) people.push({ name: m.name, data: await renderEodPdf(page), file: eodFileName(page), saved: page.saved });
   }
   return { text: formatReportText(report), teamPdf: { data: await renderTeamReportPdf(report), name: reportFileName(report, "pdf") }, people };

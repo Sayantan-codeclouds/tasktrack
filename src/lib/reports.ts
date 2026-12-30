@@ -7,6 +7,7 @@ import { User } from "./models/User";
 import { ReportDoc } from "./models/ReportDoc";
 import { POSITION_GROUP, TASK_STATUS, ticketKey, type Position, type Priority, type TaskStatus } from "./constants";
 import { addDays, appTimeZone, dayOffset, formatDay, startOfDay, weekdayOf, weekStart, workDayKey, workDayStart } from "./time";
+import { linesFor } from "./visibility";
 
 export type Period = "day" | "week";
 
@@ -244,7 +245,8 @@ export async function buildTeamReport(
     byTask.get(id)!.push(l);
   }
   const tasks = (
-    await Task.find({ _id: { $in: [...byTask.keys()] } })
+    // Not another team's ticket, even if it was mentioned in this team's group.
+    await Task.find({ _id: { $in: [...byTask.keys()] }, team: { $in: [null, team._id] } })
       .populate<{ assignee: { _id: Types.ObjectId; name: string } | null }>("assignee", "name")
       .populate<{ collaborators: { _id: Types.ObjectId; name: string }[] }>("collaborators", "name")
       .lean()
@@ -375,24 +377,37 @@ export async function buildTeamReport(
   rows.sort((a, b) => Number(b.completed) - Number(a.completed) || b.end - b.start - (a.end - a.start) || a.key.localeCompare(b.key));
 
   // ---------- EOD notes ----------
-  for (const l of logs) {
-    if (l.type !== "eod_note" || !l.user) continue;
-    const meta = l.meta as Meta;
-    const text = typeof meta?.text === "string" ? meta.text : l.message;
-    person(String(l.user)).eodNotes.push({ at: l.createdAt.toISOString(), text });
-    note(String(l.user), l.createdAt, { kind: "eod", text });
-  }
-  // EODs written on the EOD page count too (unless they also sent one in Telegram that day).
   const pageEods = await ReportDoc.find({ period: "day", key: { $in: days }, user: { $in: [...people.keys()] }, summary: { $ne: "" } })
     .select("user key summary updatedAt")
     .lean();
-  for (const d of pageEods) {
-    const p = people.get(String(d.user));
-    if (!p || p.days[d.key]?.events.some((e) => e.kind === "eod")) continue;
-    const at = new Date(Math.min(d.updatedAt.getTime(), startOf(addDays(d.key, 1)).getTime() - 1000)).toISOString();
-    p.eodNotes.push({ at, text: d.summary });
-    dayOf(p, d.key).events.push({ at, kind: "eod", text: d.summary });
+  const noteText = (l: IActivityLog) => String((l.meta as Meta)?.text ?? l.message);
+  // Someone in two teams writes one EOD: each team's report leaves out the lines about the other's tickets.
+  const lines = await linesFor([String(team._id)], [...logs.filter((l) => l.type === "eod_note").map(noteText), ...pageEods.map((d) => d.summary)]);
+  const addEod = (id: string, at: string, day: string, text: string) => {
+    const p = person(id);
+    p.eodNotes.push({ at, text });
+    dayOf(p, day).events.push({ at, kind: "eod", text });
+  };
+  const hasEod = (id: string, day: string) => Boolean(people.get(id)?.days[day]?.events.some((e) => e.kind === "eod"));
+  /** All about other teams: it still counts as an EOD, without saying what's in it. */
+  const elsewhere: { id: string; at: string; day: string }[] = [];
+  for (const l of logs) {
+    if (l.type !== "eod_note" || !l.user) continue;
+    const e = { id: String(l.user), at: l.createdAt.toISOString(), day: dayAt(l.createdAt) };
+    const text = lines(noteText(l));
+    if (text.trim()) addEod(e.id, e.at, e.day, text);
+    else elsewhere.push(e);
   }
+  // EODs written on the EOD page count too (unless they also sent one in Telegram that day).
+  for (const d of pageEods) {
+    const id = String(d.user);
+    if (hasEod(id, d.key)) continue;
+    const at = new Date(Math.min(d.updatedAt.getTime(), startOf(addDays(d.key, 1)).getTime() - 1000)).toISOString();
+    const text = lines(d.summary);
+    if (text.trim()) addEod(id, at, d.key, text);
+    else elsewhere.push({ id, at, day: d.key });
+  }
+  for (const e of elsewhere) if (!hasEod(e.id, e.day)) addEod(e.id, e.at, e.day, "EOD sent");
 
   // ---------- online / break time (presence is global, not per team) ----------
   const ids = [...people.keys()].map((id) => new Types.ObjectId(id));

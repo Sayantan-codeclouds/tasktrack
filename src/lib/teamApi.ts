@@ -4,12 +4,13 @@ import { jsonError } from "./api";
 import { canManageTeam } from "./constants";
 import { Team } from "./models/Team";
 import type { IUser } from "./models/User";
+import { scopeFor, seesTeam } from "./visibility";
 
 export const actorOf = (user: IUser) => ({ _id: String(user._id), role: user.role, position: user.position ?? null });
 
 /** For team-management routes: the team, or an error response if missing / not allowed. */
 export async function loadManagedTeam(id: string, user: IUser) {
-  if (!isValidObjectId(id)) return { ok: false as const, error: jsonError("Team not found", 404) };
+  if (!isValidObjectId(id) || !seesTeam(await scopeFor(user), id)) return { ok: false as const, error: jsonError("Team not found", 404) };
   const team = await Team.findById(id);
   if (!team) return { ok: false as const, error: jsonError("Team not found", 404) };
   const allowed = canManageTeam(actorOf(user), {
